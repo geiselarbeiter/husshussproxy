@@ -480,6 +480,26 @@ function shimMain(B, SPOOF, NAME, WEBRTC) {
     }
   } catch (e) {}
 
+  // __hhhNavFix: Weiterleitungen per JS (location.href = ..., top.location, ...) zurück in den Proxy holen
+  try {
+    if (window.navigation && navigation.addEventListener) {
+      navigation.addEventListener("navigate", function (e) {
+        try {
+          if (e.navigationType === "reload" || e.navigationType === "traverse") return;
+          if (e.hashChange || e.downloadRequest !== null || e.formData) return;
+          if (e.destination.sameDocument || !e.cancelable) return;
+          var d = new URL(e.destination.url);
+          if (!/^https?:$/.test(d.protocol)) return;
+          if (d.origin === ORIGIN && (PROXIED.test(d.pathname) || /^\/__/.test(d.pathname) || d.pathname === "/favicon.ico")) return;
+          var t = px(d.href);
+          if (!t || t === d.href) return;
+          e.preventDefault();
+          location.href = t;
+        } catch (err) {}
+      });
+    }
+  } catch (e) {}
+
   document.addEventListener("submit", function (e) {
     try {
       var f = e.target;
@@ -621,7 +641,7 @@ function rewriteHtml(html, base, topLevel) {
     return `${pre}"${esc(out)}"`;
   });
   html = html.replace(
-    /(<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*?url=)([^"'>]+)/i,
+    /(<meta[^>]+http-equiv=["']?refresh["']?[^>]*content=["'][^"']*?url=\s*['"]?)([^"'>]+)/i,
     (m, pre, v) => pre + (toProxy(v, base) || v)
   );
   html = rewriteCss(html, base);
