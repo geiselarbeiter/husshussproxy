@@ -1,27 +1,44 @@
-// Huss Huss Hub – Web-Proxy v4 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v5 · Node.js 18+, keine Abhängigkeiten.
 // Start: node server.js  →  http://localhost:3000
-// Optionale Umgebungsvariablen:
+//
+// Umgebungsvariablen (alle optional):
 //   PORT=3000            Port
 //   PROXY_PASSWORD=...   Passwortschutz (Browser-Login, Benutzername egal)
-//   NO_JS=1              Skripte der Zielseiten entfernen (sicherer, weniger kompatibel)
-//   SPOOF_PATH=0         URL-Leiste nicht auf den echten Pfad der Zielseite setzen
+//   NO_JS=1              Skripte der Zielseiten entfernen (maximal sicher, weniger kompatibel)
+//   SPOOF_PATH=0         Adresszeile nicht auf den echten Pfad der Zielseite setzen
+//   ALLOW_TRACKERS=1     Werbe-/Tracking-Domains NICHT blockieren
+//   ALLOW_WEBRTC=1       WebRTC erlauben (verrät sonst die echte IP, daher standardmäßig aus)
+//   RATE_LIMIT=6000      Max. Anfragen pro Minute und IP
+//   LOG=1                Fehler mit Adresse ins Log schreiben (Standard: keine Protokolle)
 const http = require("http");
 const tlsMod = require("tls");
 const dns = require("dns").promises;
 const net = require("net");
+const zlib = require("zlib");
 const crypto = require("crypto");
 const { Readable } = require("stream");
+const { promisify } = require("util");
+const gzip = promisify(zlib.gzip);
 
 const NAME = "Huss Huss Hub";
 const PORT = process.env.PORT || 3000;
-const MAX_TEXT_BYTES = 25 * 1024 * 1024; // nur für HTML/CSS (wird umgeschrieben)
-const CONNECT_TIMEOUT_MS = 20000;
+const MAX_TEXT_BYTES = 25 * 1024 * 1024;
+const CONNECT_TIMEOUT_MS = 12000;
+const TEXT_BODY_TIMEOUT_MS = 30000;
 const PASSWORD = process.env.PROXY_PASSWORD || "";
 const NO_JS = process.env.NO_JS === "1";
 const SPOOF = process.env.SPOOF_PATH !== "0";
+const ALLOW_TRACKERS = process.env.ALLOW_TRACKERS === "1";
+const ALLOW_WEBRTC = process.env.ALLOW_WEBRTC === "1";
+const RATE = Number(process.env.RATE_LIMIT || 6000);
+const LOG = process.env.LOG === "1";
 const ALLOW_PRIVATE = process.env.ALLOW_PRIVATE === "1"; // nur für lokale Tests!
+const log = (...a) => { if (LOG) console.log(...a); };
+
+// Einheitliche, unauffällige Browser-Kennung (keine Daten des echten Browsers an Zielseiten)
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+const ACCEPT_LANG = "en-US,en;q=0.9";
 
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -36,12 +53,55 @@ const proxify = (abs) => {
 };
 const PROXY_PATH_RE = /^\/p\/(https?)\/([^/?#]+)([^?#]*)(\?[^#]*)?/;
 
-const FAVICON_SVG =
-  "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>" +
-  "<stop offset='0' stop-color='#8b7bff'/><stop offset='1' stop-color='#40c4ff'/></linearGradient></defs>" +
-  "<rect width='64' height='64' rx='18' fill='url(#g)'/>" +
-  "<text x='32' y='45' font-size='34' text-anchor='middle' fill='white' font-family='Arial' font-weight='800'>H</text></svg>";
-const FAVICON = "data:image/svg+xml," + encodeURIComponent(FAVICON_SVG);
+// ---------- Neutrales Tab-Symbol (PNG, wird beim Start erzeugt – läuft in allen Browsern) ----------
+function makeFaviconPng() {
+  const crcT = [];
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crcT[n] = c >>> 0; }
+  const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type), data]);
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td));
+    return Buffer.concat([len, td, crc]);
+  };
+  const S = 32, raw = Buffer.alloc((S * 4 + 1) * S);
+  for (let y = 0; y < S; y++) {
+    raw[y * (S * 4 + 1)] = 0;
+    for (let x = 0; x < S; x++) {
+      const inner = x >= 9 && x < 23 && y >= 9 && y < 23;
+      const v = inner ? 205 : 64;
+      const o = y * (S * 4 + 1) + 1 + x * 4;
+      raw[o] = raw[o + 1] = raw[o + 2] = v; raw[o + 3] = 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(S, 0); ihdr.writeUInt32BE(S, 4); ihdr[8] = 8; ihdr[9] = 6;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+const FAVICON_PNG = makeFaviconPng();
+const FAVICON = "data:image/png;base64," + FAVICON_PNG.toString("base64");
+
+// ---------- Werbe-/Tracking-Domains (werden sofort blockiert) ----------
+const TRACKERS = [
+  "google-analytics.com", "googletagmanager.com", "googletagservices.com", "googlesyndication.com", "doubleclick.net",
+  "googleadservices.com", "adservice.google.com", "imasdk.googleapis.com", "2mdn.net", "facebook.net", "hotjar.com", "hotjar.io",
+  "segment.io", "segment.com", "mixpanel.com", "amplitude.com", "clarity.ms", "scorecardresearch.com", "quantserve.com",
+  "quantcount.com", "adnxs.com", "criteo.com", "criteo.net", "taboola.com", "outbrain.com", "amazon-adsystem.com",
+  "adsrvr.org", "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com", "moatads.com", "adform.net",
+  "smartadserver.com", "indexww.com", "bidswitch.net", "demdex.net", "krxd.net", "bluekai.com", "everesttech.net",
+  "nr-data.net", "fullstory.com", "mouseflow.com", "crazyegg.com", "appsflyer.com", "adjust.com", "branch.io",
+  "adinplay.com", "advertising.com", "yieldmo.com", "sharethrough.com", "33across.com", "lijit.com", "sovrn.com",
+  "contextweb.com", "gumgum.com", "teads.tv", "media.net", "tiktok.com/analytics", "analytics.tiktok.com", "ads-twitter.com",
+  "licdn.com/analytics", "snap.licdn.com", "bat.bing.com", "stats.g.doubleclick.net", "trafficjunky.net", "exoclick.com",
+];
+const TRACKER_HOSTS = TRACKERS.filter((d) => !d.includes("/"));
+const isTracker = (host) => !ALLOW_TRACKERS && TRACKER_HOSTS.some((d) => host === d || host.endsWith("." + d));
+
+const TRACK_PARAMS = /^(utm_[a-z0-9_]+|fbclid|gclid|gclsrc|dclid|msclkid|yclid|twclid|ttclid|igshid|mc_eid|mc_cid|_ga|_gl|vero_id|s_kwcid|ef_id|wickedid)$/i;
+function stripTracking(u) {
+  const bad = [...u.searchParams.keys()].filter((k) => TRACK_PARAMS.test(k));
+  for (const k of bad) u.searchParams.delete(k);
+}
 
 // ---------- Sicherheit ----------
 function isPrivateIp(ip) {
@@ -77,6 +137,16 @@ function authorized(req) {
   return crypto.timingSafeEqual(sha(pass), sha(PASSWORD));
 }
 
+// Einfache Mengenbegrenzung pro IP (nur im Arbeitsspeicher, 1 Minute, nie protokolliert)
+const buckets = new Map();
+function limited(req) {
+  const ip = (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "?";
+  const now = Date.now();
+  let b = buckets.get(ip);
+  if (!b || now - b.t > 60000) { b = { n: 0, t: now }; buckets.set(ip, b); }
+  return ++b.n > RATE;
+}
+
 function normalizeInput(raw) {
   let u = (raw || "").trim();
   if (!u) throw new Error("Keine URL angegeben.");
@@ -95,8 +165,8 @@ function resolveQuery(q) {
 }
 
 // ---------- Cookies ----------
-// Browser ↔ Proxy: hhh_sid (Sitzung), hhh_t (zuletzt geöffnete Seite, für Notfall-Zuordnung).
-// Proxy ↔ Zielseiten: eigener Cookie-Speicher pro Sitzung (Zielseiten-Cookies landen nie im Browser).
+// Browser ↔ Proxy: nur hhh_sid (Sitzung) und hhh_t (zuletzt geöffnete Seite). Beides Sitzungs-Cookies.
+// Proxy ↔ Zielseiten: eigener Cookie-Speicher im Arbeitsspeicher; nach 2 h Inaktivität gelöscht.
 function parseCookies(h) {
   const o = {};
   (h || "").split(/;\s*/).forEach((p) => {
@@ -113,12 +183,19 @@ function cookieStr(req, name, value, maxAge) {
 const SESSIONS = new Map();
 function getSession(id) {
   let s = id && SESSIONS.get(id);
-  if (!s) s = { id: crypto.randomBytes(16).toString("hex"), jar: [] };
+  if (!s) s = { id: crypto.randomBytes(16).toString("hex"), jar: [], t: 0 };
+  s.t = Date.now();
   SESSIONS.delete(s.id);
   SESSIONS.set(s.id, s);
   while (SESSIONS.size > 1000) SESSIONS.delete(SESSIONS.keys().next().value);
   return s;
 }
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, s] of SESSIONS) if (now - s.t > 2 * 3600 * 1000) SESSIONS.delete(k);
+  for (const [k, b] of buckets) if (now - b.t > 60000) buckets.delete(k);
+}, 60000).unref();
+
 const hostMatch = (host, c) => (c.hostOnly ? host === c.domain : host === c.domain || host.endsWith("." + c.domain));
 function storeCookies(sess, host, list) {
   for (const sc of list) {
@@ -181,7 +258,7 @@ function rewriteCss(css, base) {
 }
 
 // === Läuft im Browser der Zielseite (auch in iframes) ===
-function shimMain(B, SPOOF, NAME) {
+function shimMain(B, SPOOF, NAME, WEBRTC) {
   var ORIGIN = location.origin;
   var REAL = new URL(B);
   var isTop = window.top === window.self;
@@ -191,13 +268,10 @@ function shimMain(B, SPOOF, NAME) {
   window.__hhhURL = B;
 
   if (isTop) {
-    // Fenster merkt sich die Zielseite (für Reload/Navigation auf "/pfad" ohne /p/-Präfix)
     try { window.name = "__hhh:" + REAL.origin; } catch (e) {}
-    // URL-Leiste zeigt den echten Pfad, damit Single-Page-Apps (Router) richtig starten
     if (spoof) {
       try { history.replaceState(history.state, "", REAL.pathname + REAL.search + location.hash); } catch (e) {}
     }
-    // Tab-Titel bleibt fest
     try {
       Object.defineProperty(Document.prototype, "title", {
         get: function () { return NAME; },
@@ -206,6 +280,28 @@ function shimMain(B, SPOOF, NAME) {
       });
     } catch (e) {}
   }
+
+  // --- Privatsphäre: keine IP-/Geräte-/Standortdaten an Zielseiten ---
+  if (!WEBRTC) {
+    ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCSessionDescription", "RTCIceCandidate"].forEach(function (k) {
+      try { Object.defineProperty(window, k, { value: undefined, configurable: true, writable: true }); } catch (e) {}
+    });
+  }
+  try {
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition = function (ok, err) { if (err) err({ code: 1, message: "Denied" }); };
+      navigator.geolocation.watchPosition = function (ok, err) { if (err) err({ code: 1, message: "Denied" }); return 0; };
+    }
+    if (navigator.mediaDevices) {
+      navigator.mediaDevices.getUserMedia = function () { return Promise.reject(new DOMException("Denied", "NotAllowedError")); };
+      navigator.mediaDevices.enumerateDevices = function () { return Promise.resolve([]); };
+    }
+    if ("getBattery" in navigator) Object.defineProperty(Navigator.prototype, "getBattery", { value: undefined, configurable: true });
+    Object.defineProperty(Navigator.prototype, "language", { get: function () { return "en-US"; }, configurable: true });
+    var LANGS = Object.freeze(["en-US", "en"]);
+    Object.defineProperty(Navigator.prototype, "languages", { get: function () { return LANGS; }, configurable: true });
+  } catch (e) {}
+
   function base() { return spoof ? REAL.origin + location.pathname + location.search : B; }
 
   function px(u) {
@@ -289,7 +385,6 @@ function shimMain(B, SPOOF, NAME) {
     window.WebSocket = PWS;
   }
 
-  // postMessage zwischen Seite und eingebettetem Spiel: Herkunftsprüfungen sollen weiter klappen
   var opm = window.postMessage;
   window.postMessage = function (m, a) {
     var args = [m];
@@ -317,7 +412,6 @@ function shimMain(B, SPOOF, NAME) {
       },
     });
   } catch (e) {}
-  // document.referrer in iframes = echte Adresse der einbettenden Seite
   try {
     var rd = Object.getOwnPropertyDescriptor(Document.prototype, "referrer");
     Object.defineProperty(Document.prototype, "referrer", {
@@ -403,11 +497,10 @@ function shimMain(B, SPOOF, NAME) {
     } catch (err) {}
   }, false);
 
-  // nachträglich eingefügte Elemente; fremde <title>/Favicons werden entfernt
   function fix(el) {
     if (!el || el.nodeType !== 1) return;
     if (el instanceof HTMLTitleElement && !el.hasAttribute("data-hhh")) { el.remove(); return; }
-    if (el instanceof HTMLLinkElement && /icon/i.test(el.getAttribute("rel") || "") && !el.hasAttribute("data-hhh")) { el.remove(); return; }
+    if (el instanceof HTMLLinkElement && /icon|manifest/i.test(el.getAttribute("rel") || "") && !el.hasAttribute("data-hhh")) { el.remove(); return; }
     var list = [el].concat([].slice.call(el.querySelectorAll("[src],[href],[srcset],[poster],[data-src]")));
     list.forEach(function (n) {
       ["src", "href", "poster", "data-src"].forEach(function (a) {
@@ -424,38 +517,31 @@ function shimMain(B, SPOOF, NAME) {
 }
 const SHIM_SRC = shimMain.toString();
 
-// === Schwebende Leiste (nur im obersten Fenster) ===
+// === Schlichte Leiste (nur im obersten Fenster) ===
 function barMain(B) {
   if (window.top !== window.self) return;
   var CSS =
-    "*{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,sans-serif}" +
-    ".wrap{pointer-events:auto;margin:10px;display:flex;align-items:center;gap:4px;padding:5px;border-radius:16px;" +
-    "background:rgba(18,20,30,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);" +
-    "border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 30px rgba(0,0,0,.35);color:#fff;max-width:calc(100vw - 20px)}" +
-    "button{all:unset;cursor:pointer;width:32px;height:32px;display:grid;place-items:center;border-radius:10px;font-size:15px;color:#dfe3ff;flex:none}" +
-    "button:hover{background:rgba(255,255,255,.14)}" +
-    ".brand{font-weight:700;font-size:13px;padding:0 8px;background:linear-gradient(90deg,#a99cff,#5cc8ff);" +
-    "-webkit-background-clip:text;background-clip:text;color:transparent;cursor:pointer;white-space:nowrap}" +
-    "input{border:0;outline:0;width:min(36vw,380px);min-width:80px;padding:8px 12px;border-radius:10px;" +
-    "background:rgba(255,255,255,.09);font-size:13px;color:#fff}" +
-    "input:focus{background:rgba(255,255,255,.17)}" +
-    ".mini{pointer-events:auto;margin:10px;width:38px;height:38px;border-radius:12px;background:rgba(18,20,30,.84);" +
-    "border:1px solid rgba(255,255,255,.12);font-weight:800;color:#fff;font-size:15px}" +
+    "*{box-sizing:border-box;font-family:system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif}" +
+    ".wrap{pointer-events:auto;margin:8px;display:flex;align-items:stretch;gap:0;background:#1b1b1b;border:1px solid #4a4a4a;" +
+    "color:#e6e6e6;max-width:calc(100vw - 16px);box-shadow:0 2px 10px rgba(0,0,0,.35)}" +
+    "button{all:unset;cursor:pointer;width:34px;height:34px;display:grid;place-items:center;font-size:14px;color:#cfcfcf;flex:none}" +
+    "button:hover{background:#333;color:#fff}" +
+    ".sep{width:1px;background:#4a4a4a;flex:none}" +
+    ".brand{font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;padding:0 12px;display:flex;align-items:center;" +
+    "cursor:pointer;white-space:nowrap;color:#bdbdbd}" +
+    ".brand:hover{color:#fff}" +
+    "input{border:0;outline:0;width:min(36vw,380px);min-width:80px;padding:0 12px;height:34px;background:#262626;font-size:13px;color:#eee;border-radius:0}" +
+    "input:focus{background:#303030}" +
+    ".mini{pointer-events:auto;margin:8px;width:34px;height:34px;background:#1b1b1b;border:1px solid #4a4a4a;color:#cfcfcf;font-size:14px}" +
     ".hide{display:none!important}" +
     "@media(max-width:560px){.brand{display:none}}";
   var HTML =
     '<div class="wrap" id="w">' +
-    '<button id="b" title="Zurück">←</button><button id="f" title="Vor">→</button><button id="r" title="Neu laden">⟳</button>' +
-    '<span class="brand" id="h" title="Startseite">Huss Huss Hub</span>' +
+    '<button id="b" title="Zurück">←</button><button id="f" title="Vor">→</button><button id="r" title="Neu laden">↻</button>' +
+    '<span class="sep"></span><span class="brand" id="h" title="Startseite">Huss Huss Hub</span><span class="sep"></span>' +
     '<input id="u" spellcheck="false" autocomplete="off" placeholder="Suche oder Adresse">' +
-    '<button id="fs" title="Vollbild">⛶</button><button id="x" title="Ausblenden">–</button></div>' +
-    '<button class="mini hide" id="m" title="Leiste einblenden">H</button>';
-
-  try {
-    var r = JSON.parse(localStorage.getItem("hhh_recent") || "[]").filter(function (x) { return x !== B; });
-    r.unshift(B);
-    localStorage.setItem("hhh_recent", JSON.stringify(r.slice(0, 8)));
-  } catch (e) {}
+    '<span class="sep"></span><button id="fs" title="Vollbild">⛶</button><button id="x" title="Ausblenden">–</button></div>' +
+    '<button class="mini hide" id="m" title="Leiste einblenden">⋯</button>';
 
   function mk() {
     if (document.getElementById("hhh-bar")) return;
@@ -485,11 +571,11 @@ function barMain(B) {
       $("w").classList.toggle("hide", v);
       $("m").classList.toggle("hide", !v);
       host.style.justifyContent = v ? "flex-end" : "center";
-      try { localStorage.setItem("hhh_min", v ? "1" : "0"); } catch (e) {}
+      try { sessionStorage.setItem("hhh_min", v ? "1" : "0"); } catch (e) {}
     }
     $("x").onclick = function () { setMin(true); };
     $("m").onclick = function () { setMin(false); };
-    try { if (localStorage.getItem("hhh_min") === "1") setMin(true); } catch (e) {}
+    try { if (sessionStorage.getItem("hhh_min") === "1") setMin(true); } catch (e) {}
     document.documentElement.appendChild(host);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mk);
@@ -500,15 +586,24 @@ const BAR_SRC = barMain.toString();
 function rewriteHtml(html, base, topLevel) {
   if (NO_JS) {
     html = html
-      .replace(/<script\b[\s\S]*?<\/script\s*>/gi, "")
+      .replace(/<script(?:\s[^>]*)?>[\s\S]*?<\/script\s*>/gi, "")
       .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*')/gi, "");
   }
+
+  // Inhalt von <script>-Blöcken wird NIE verändert (sonst werden Inline-Code/JSON zerstört)
+  const bodies = [];
+  html = html.replace(/(<script(?:\s[^>]*)?>)([\s\S]*?)(<\/script\s*>)/gi, (m, o, b, c) => {
+    bodies.push(b);
+    return o + "" + (bodies.length - 1) + "" + c;
+  });
+
   html = html
     .replace(/<base\b[^>]*>/gi, "")
     .replace(/<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi, "")
     .replace(/<meta[^>]+name=["']?referrer["']?[^>]*>/gi, "")
-    .replace(/<title\b[^>]*>[\s\S]*?<\/title\s*>/i, "") // Titel der Zielseite entfernen
-    .replace(/<link\b[^>]*\brel\s*=\s*["']?[^"'>]*icon[^>]*>/gi, "") // Favicons der Zielseite entfernen
+    .replace(/<meta[^>]+name=["']?(?:msapplication-[a-z]+|application-name|apple-mobile-web-app-title)["']?[^>]*>/gi, "")
+    .replace(/<title\b[^>]*>[\s\S]*?<\/title\s*>/i, "")
+    .replace(/<link\b[^>]*\brel\s*=\s*["']?[^"'>]*(?:icon|manifest)[^>]*>/gi, "")
     .replace(/\s(?:integrity|nonce)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
 
   const ATTR = "href|src|poster|data-src|data-original|data-lazy-src|data-lazy|data-url|data-image";
@@ -532,16 +627,26 @@ function rewriteHtml(html, base, topLevel) {
   html = rewriteCss(html, base);
 
   const j = JSON.stringify(base).replace(/</g, "\\u003c");
-  let inject = `<title data-hhh>${NAME}</title><link rel="icon" type="image/svg+xml" data-hhh href="${FAVICON}">`;
-  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)});</script>`;
+  let inject = `<title data-hhh>${NAME}</title><link rel="icon" type="image/png" data-hhh href="${FAVICON}"><link rel="shortcut icon" type="image/png" data-hhh href="${FAVICON}">`;
+  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC});</script>`;
   if (topLevel && !NO_JS) inject += `<script>(${BAR_SRC})(${j});</script>`;
-  html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + inject) : inject + html;
+
+  const headRe = /<head(?:\s[^>]*)?>/i;
+  const htmlRe = /<html(?:\s[^>]*)?>/i;
+  if (headRe.test(html)) html = html.replace(headRe, (m) => m + inject);
+  else if (htmlRe.test(html)) html = html.replace(htmlRe, (m) => m + inject);
+  else {
+    const dm = /^\s*<!doctype[^>]*>/i.exec(html); // nie vor den Doctype schreiben (sonst Quirks-Modus)
+    html = dm ? dm[0] + inject + html.slice(dm[0].length) : inject + html;
+  }
 
   if (topLevel && NO_JS) {
-    const pill = `<a href="/__hub" style="position:fixed;top:10px;left:10px;z-index:2147483647;background:#14161f;color:#cfd4ff;font:600 13px system-ui;padding:8px 12px;border-radius:12px;text-decoration:none">← ${NAME}</a>`;
-    html = /<body[^>]*>/i.test(html) ? html.replace(/<body[^>]*>/i, (m) => m + pill) : html + pill;
+    const pill = `<a href="/__hub" style="position:fixed;top:8px;left:8px;z-index:2147483647;background:#1b1b1b;border:1px solid #4a4a4a;color:#ddd;font:600 11px system-ui;letter-spacing:.12em;text-transform:uppercase;padding:9px 12px;text-decoration:none">← ${NAME}</a>`;
+    const bodyRe = /<body(?:\s[^>]*)?>/i;
+    html = bodyRe.test(html) ? html.replace(bodyRe, (m) => m + pill) : html + pill;
   }
-  return html;
+
+  return html.replace(/(\d+)/g, (m, i) => bodies[i]);
 }
 
 function decodeBuf(buf, type) {
@@ -550,114 +655,70 @@ function decodeBuf(buf, type) {
   try { return new TextDecoder(cs || "utf-8").decode(buf); } catch { return buf.toString("utf8"); }
 }
 
-// ---------- Oberfläche ----------
+// ---------- Oberfläche (grau, eckig, ohne Schnörkel) ----------
 const BASE_CSS = `
-:root{color-scheme:dark;--bg:#0b0d14;--card:rgba(255,255,255,.055);--line:rgba(255,255,255,.1);--txt:#eef0ff;--mut:#9aa1c7;--a:#8b7bff;--b:#40c4ff}
-*{box-sizing:border-box}
-body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--txt);background:var(--bg);
-background-image:radial-gradient(900px 500px at 15% -10%,rgba(139,123,255,.28),transparent 60%),radial-gradient(800px 500px at 100% 0%,rgba(64,196,255,.2),transparent 60%),radial-gradient(700px 500px at 50% 120%,rgba(255,92,200,.12),transparent 60%)}
+:root{color-scheme:light dark;--bg:#f3f3f3;--fg:#1a1a1a;--mut:#6d6d6d;--line:#cdcdcd;--card:#fff;--btn:#1a1a1a;--btnfg:#f3f3f3}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#e8e8e8;--mut:#8c8c8c;--line:#3a3a3a;--card:#1e1e1e;--btn:#e8e8e8;--btnfg:#161616}}
+*{box-sizing:border-box;border-radius:0}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);
+font:15px/1.55 system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+main{width:min(560px,90vw)}
+h1{margin:0 0 26px;font-size:12px;font-weight:600;letter-spacing:.16em;text-transform:uppercase}
 `;
 
-const SITES = [
-  ["🔎", "DuckDuckGo", "https://duckduckgo.com/html/"],
-  ["📚", "Wikipedia", "https://de.wikipedia.org/"],
-  ["🎮", "CrazyGames", "https://www.crazygames.com/"],
-  ["🕹️", "Poki", "https://poki.com/"],
-  ["👾", "Y8 Games", "https://www.y8.com/"],
-  ["🧩", "itch.io", "https://itch.io/games/html5"],
-];
+const meta = [
+  "Keine Protokolle",
+  ALLOW_TRACKERS ? null : "Tracker blockiert",
+  ALLOW_WEBRTC ? null : "WebRTC aus",
+  "Neutraler Tab",
+].filter(Boolean);
 
-// Weiterleitung auf die zuletzt geöffnete Seite dieses Tabs (window.name) – oder Startseite
+// Weiterleitung auf die zuletzt geöffnete Seite dieses Tabs (window.name) – sonst Startseite
 const RESUME_JS =
   'try{var n=window.name;if(n&&n.indexOf("__hhh:")===0){var o=n.slice(6),i=o.indexOf("://");' +
   'if(i>0){location.replace("/p/"+o.slice(0,i)+"/"+o.slice(i+3)+location.pathname+location.search+location.hash);}}}catch(e){}';
 
 function indexHtml(resume) {
   return `<!doctype html><html lang="de"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${NAME}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}">
 <script>${resume ? RESUME_JS : 'try{window.name="";}catch(e){}'}</script>
 <style>${BASE_CSS}
-main{width:min(760px,92vw);margin:0 auto;padding:12vh 0 40px;text-align:center}
-.logo{width:76px;height:76px;margin:0 auto 18px;border-radius:24px;display:grid;place-items:center;font-size:40px;font-weight:800;
-background:linear-gradient(135deg,var(--a),var(--b));box-shadow:0 14px 50px rgba(100,120,255,.45)}
-h1{margin:0;font-size:clamp(34px,7vw,56px);letter-spacing:-.02em;line-height:1.05;
-background:linear-gradient(90deg,#fff,#bfc6ff 55%,#7fd8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
-.tag{margin:12px 0 34px;color:var(--mut);font-size:17px}
-form{position:relative}
-form input{width:100%;padding:19px 130px 19px 54px;border-radius:20px;border:1px solid var(--line);background:rgba(255,255,255,.07);
-color:var(--txt);font-size:17px;outline:0;backdrop-filter:blur(10px);transition:.2s}
-form input:focus{border-color:var(--a);box-shadow:0 0 0 4px rgba(139,123,255,.25);background:rgba(255,255,255,.1)}
-form .ic{position:absolute;left:20px;top:50%;transform:translateY(-50%);font-size:19px;opacity:.7}
-form button{position:absolute;right:8px;top:8px;bottom:8px;padding:0 24px;border:0;border-radius:14px;cursor:pointer;color:#fff;font-size:16px;font-weight:600;
-background:linear-gradient(135deg,var(--a),var(--b));transition:.15s}
-form button:hover{filter:brightness(1.1);transform:translateY(-1px)}
-.grid{margin:34px 0 0;display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px}
-.card{display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 10px;border-radius:18px;background:var(--card);
-border:1px solid var(--line);color:var(--txt);text-decoration:none;font-weight:600;font-size:14px;transition:.18s}
-.card:hover{transform:translateY(-3px);border-color:rgba(139,123,255,.6);background:rgba(255,255,255,.09)}
-.ico{font-size:28px}
-#recent{margin-top:30px;text-align:left}
-#recent h2{font-size:13px;font-weight:600;color:var(--mut);text-transform:uppercase;letter-spacing:.08em;margin:0 0 10px;display:flex;justify-content:space-between}
-#recent button{all:unset;cursor:pointer;color:var(--mut);font-size:12px;text-transform:none;letter-spacing:0}
-#recent button:hover{color:var(--txt)}
-.chip{display:inline-block;margin:0 8px 8px 0;padding:8px 14px;border-radius:999px;background:var(--card);border:1px solid var(--line);
-color:var(--txt);text-decoration:none;font-size:13px}
-.chip:hover{border-color:var(--a)}
-footer{margin-top:44px;color:var(--mut);font-size:12.5px;line-height:1.6}
+form{display:flex;border:1px solid var(--fg);background:var(--card)}
+input{flex:1;min-width:0;padding:15px 16px;border:0;background:transparent;color:var(--fg);font:inherit;outline:0}
+button{padding:0 24px;border:0;background:var(--btn);color:var(--btnfg);font:inherit;font-weight:600;cursor:pointer}
+button:hover{opacity:.85}
+.meta{margin-top:20px;display:flex;flex-wrap:wrap;gap:6px 20px;color:var(--mut);font-size:12.5px}
+.meta span::before{content:"";display:inline-block;width:6px;height:6px;margin-right:8px;background:var(--mut)}
 </style></head><body><main>
-<div class="logo">H</div>
 <h1>${NAME}</h1>
-<p class="tag">Dein Tor ins Netz – Adresse eingeben oder einfach suchen.</p>
 <form action="/__go" method="get">
-<span class="ic">🔍</span>
-<input name="q" placeholder="Suche oder Adresse eingeben …" autofocus required autocomplete="off" spellcheck="false">
-<button>Los</button>
+<input name="q" placeholder="Adresse oder Suchbegriff" autofocus required autocomplete="off" spellcheck="false">
+<button>Öffnen</button>
 </form>
-<div class="grid">
-${SITES.map(([i, n, u]) => `<a class="card" href="/__go?q=${encodeURIComponent(u)}"><span class="ico">${i}</span>${n}</a>`).join("\n")}
-</div>
-<section id="recent" hidden><h2><span>Zuletzt besucht</span><button id="clear">Verlauf löschen</button></h2><div id="rlist"></div></section>
-<footer>Seitentitel und Symbol im Tab bleiben immer „${NAME}“. Spiele laufen je nach Seite unterschiedlich gut.</footer>
-</main>
-<script>
-(function(){
-  var box=document.getElementById("recent"),list=document.getElementById("rlist"),r=[];
-  try{r=JSON.parse(localStorage.getItem("hhh_recent")||"[]");}catch(e){}
-  r=r.filter(function(u){return typeof u==="string"&&u.indexOf("http")===0;}).slice(0,6);
-  if(!r.length)return;
-  box.hidden=false;
-  r.forEach(function(u){
-    var a=document.createElement("a");a.className="chip";a.href="/__go?q="+encodeURIComponent(u);a.title=u;
-    try{a.textContent=new URL(u).host;}catch(e){a.textContent=u;}
-    list.appendChild(a);
-  });
-  document.getElementById("clear").onclick=function(){try{localStorage.removeItem("hhh_recent");}catch(e){}box.hidden=true;};
-})();
-</script></body></html>`;
+<div class="meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
+</main></body></html>`;
 }
 const INDEX_RESUME = indexHtml(true);
 const INDEX_HUB = indexHtml(false);
 
-// Kleine Seite für Navigationen auf "/irgendwas" ohne /p/-Präfix (z. B. location.href = "/spiel")
-const BOOTSTRAP = `<!doctype html><meta charset="utf-8"><title>${NAME}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}">
-<body style="background:#0b0d14"><script>${RESUME_JS}location.replace("/__hub");</script>`;
+const BOOTSTRAP = `<!doctype html><meta charset="utf-8"><title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}">
+<body style="background:#161616"><script>${RESUME_JS}location.replace("/__hub");</script>`;
 
 function sendError(res, code, msg) {
-  res.writeHead(code, { "content-type": "text/html; charset=utf-8" });
+  res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
   res.end(`<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${NAME}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}"><style>${BASE_CSS}
-.box{width:min(520px,90vw);margin:18vh auto;padding:32px;border-radius:22px;background:var(--card);border:1px solid var(--line);text-align:center}
-h2{margin:0 0 8px}p{color:var(--mut);margin:0 0 22px;line-height:1.5}
-a{display:inline-block;padding:11px 22px;border-radius:14px;background:linear-gradient(135deg,var(--a),var(--b));color:#fff;text-decoration:none;font-weight:600}
-</style></head><body><div class="box"><div style="font-size:44px">😵</div><h2>Das hat nicht geklappt</h2><p>${esc(msg)}</p><a href="/__hub">Zur Startseite</a></div></body></html>`);
+<title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}"><style>${BASE_CSS}
+.box{border:1px solid var(--fg);background:var(--card);padding:26px}
+h2{margin:0 0 8px;font-size:16px}p{margin:0 0 22px;color:var(--mut)}
+a{display:inline-block;padding:10px 20px;background:var(--btn);color:var(--btnfg);text-decoration:none;font-weight:600}
+</style></head><body><main><h1>${NAME}</h1><div class="box"><h2>Das hat nicht geklappt</h2><p>${esc(msg)}</p><a href="/__hub">Zur Startseite</a></div></main></body></html>`);
 }
 
 function validOrigin(o) {
   try { const u = new URL(o); return /^https?:$/.test(u.protocol) ? u.origin : null; } catch { return null; }
 }
 
-// Anfragen außerhalb von /p/: Navigationen → Bootstrap (window.name); Teilressourcen → Referer/Cookie
 function fallback(req, res, cookies) {
   const dest = req.headers["sec-fetch-dest"];
   const accept = req.headers.accept || "";
@@ -681,14 +742,17 @@ function fallback(req, res, cookies) {
   sendError(res, 404, "Seite nicht gefunden.");
 }
 
-// Echte URL der einbettenden Seite (für Hotlink-Schutz/CORS auf Spiele-CDNs)
-function realReferer(req) {
+// Referer an Zielseiten minimieren: gleiche Herkunft → Pfad ohne Query; fremde Herkunft → nur Domain
+function outgoingReferer(req, target) {
   try {
     const ref = new URL(req.headers.referer || "");
     const m = PROXY_PATH_RE.exec(ref.pathname + ref.search);
-    if (m) return `${m[1]}://${m[2]}${m[3] || "/"}${m[4] || ""}`;
+    if (m) {
+      const real = new URL(`${m[1]}://${m[2]}${m[3] || "/"}${m[4] || ""}`);
+      return real.origin === target.origin ? real.origin + real.pathname : real.origin + "/";
+    }
   } catch {}
-  return null;
+  return target.origin + "/";
 }
 
 function readBody(req, limit) {
@@ -704,17 +768,38 @@ function readBody(req, limit) {
   });
 }
 
+const compressible = (t) => /^(text\/(?!event-stream)|application\/(javascript|x-javascript|json|xml|wasm|manifest\+json)|image\/svg)/i.test(t || "");
+const acceptsGzip = (req) => /\bgzip\b/.test(req.headers["accept-encoding"] || "");
+
+async function sendBuf(req, res, status, out, buf) {
+  if (buf.length > 1024 && acceptsGzip(req) && compressible(out["content-type"]) && status !== 206) {
+    buf = await gzip(buf);
+    out["content-encoding"] = "gzip";
+    out.vary = "Accept-Encoding";
+  }
+  out["content-length"] = buf.length;
+  res.writeHead(status, out);
+  res.end(req.method === "HEAD" ? undefined : buf);
+}
+
+const timeoutAfter = (ms, p) =>
+  Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error("timeout"), { name: "TimeoutError" })), ms).unref())]);
+
 const server = http.createServer(async (req, res) => {
   if (!authorized(req)) {
     res.writeHead(401, { "www-authenticate": `Basic realm="${NAME}"` });
     return res.end("Login nötig");
   }
+  if (limited(req)) {
+    res.writeHead(429, { "retry-after": "30" });
+    return res.end("Zu viele Anfragen");
+  }
   const reqUrl = new URL(req.url, "http://localhost");
   const cookies = parseCookies(req.headers.cookie);
 
   if (reqUrl.pathname === "/favicon.ico") {
-    res.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" });
-    return res.end(FAVICON_SVG);
+    res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
+    return res.end(FAVICON_PNG);
   }
   if (reqUrl.pathname === "/__hub") {
     res.writeHead(200, {
@@ -728,7 +813,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const resolved = resolveQuery(reqUrl.searchParams.get("q"));
       if (!resolved) throw new Error("Bitte eine Adresse oder einen Suchbegriff eingeben.");
-      res.writeHead(302, { location: proxify(normalizeInput(resolved).href) });
+      res.writeHead(302, { location: proxify(normalizeInput(resolved).href), "cache-control": "no-store" });
       return res.end();
     } catch (e) {
       return sendError(res, 400, e.message);
@@ -752,27 +837,42 @@ const server = http.createServer(async (req, res) => {
   res.on("close", () => ac.abort());
   const sess = getSession(cookies.hhh_sid);
   const setCookies = [];
-  if (cookies.hhh_sid !== sess.id) setCookies.push(cookieStr(req, "hhh_sid", sess.id, 60 * 60 * 24 * 30));
-  const withCookies = (o) => (setCookies.length ? { ...o, "set-cookie": setCookies } : o);
+  if (cookies.hhh_sid !== sess.id) setCookies.push(cookieStr(req, "hhh_sid", sess.id, null));
+  const secure = req.socket.encrypted || req.headers["x-forwarded-proto"] === "https";
+  const baseHeaders = {
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "same-origin",
+    "permissions-policy": "geolocation=(), camera=(), microphone=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()",
+  };
+  if (secure) baseHeaders["strict-transport-security"] = "max-age=31536000";
+  const withCookies = (o) => ({ ...baseHeaders, ...o, ...(setCookies.length ? { "set-cookie": setCookies } : {}) });
 
   let target;
   try {
     target = new URL(`${m[1]}://${m[2]}${m[3]}${m[4] || ""}`);
+
+    // Werbe-/Tracking-Server: sofort blockieren (schneller, privater)
+    if (isTracker(target.hostname)) {
+      res.writeHead(403, withCookies({ "x-hhh-blocked": "tracker", "content-length": "0" }));
+      return res.end();
+    }
+    stripTracking(target);
     await assertPublicHost(target.hostname);
 
     const dest = req.headers["sec-fetch-dest"];
     const isNav = dest === "document" || (!dest && /text\/html/.test(req.headers.accept || ""));
-    const refReal = realReferer(req);
     const headers = {
       "user-agent": UA,
       accept: req.headers.accept || "*/*",
-      "accept-language": req.headers["accept-language"] || "en",
-      referer: refReal || target.origin + "/",
+      "accept-language": ACCEPT_LANG,
+      referer: outgoingReferer(req, target),
+      dnt: "1",
+      "sec-gpc": "1",
     };
     if (isNav) headers["upgrade-insecure-requests"] = "1";
     if (req.headers.range) headers.range = req.headers.range;
     if (req.headers.origin || !["GET", "HEAD"].includes(req.method)) {
-      headers.origin = refReal ? new URL(refReal).origin : target.origin;
+      headers.origin = new URL(headers.referer).origin;
     }
     const ch = cookieHeader(sess, target);
     if (ch) headers.cookie = ch;
@@ -790,7 +890,7 @@ const server = http.createServer(async (req, res) => {
       clearTimeout(timer);
     }
     storeCookies(sess, target.hostname, getSetCookie(upstream.headers));
-    if (upstream.status >= 400) console.log(`[${upstream.status}] ${req.method} ${target.href}`);
+    if (upstream.status >= 400) log(`[${upstream.status}] ${req.method} ${target.href}`);
 
     if (upstream.status >= 300 && upstream.status < 400 && upstream.headers.get("location")) {
       const loc = new URL(upstream.headers.get("location"), target).href;
@@ -802,23 +902,22 @@ const server = http.createServer(async (req, res) => {
     const isHtml = /text\/html|application\/xhtml/i.test(type);
     const isCss = /text\/css/i.test(type);
 
-    // Bot-Schutz erkannt (z. B. Cloudflare-Challenge)? Dann verständliche Meldung statt kaputter Seite.
     const srv = (upstream.headers.get("server") || "").toLowerCase();
     if (isHtml && [403, 429, 503].includes(upstream.status) && (upstream.headers.get("cf-mitigated") || srv.includes("cloudflare"))) {
       throw new Error(
         `${target.host} blockiert Anfragen von diesem Server (Bot-Schutz, Status ${upstream.status}). ` +
-        "Das lässt sich im Proxy nicht umgehen. Manchmal klappt es, wenn der Proxy von einer privaten Internetverbindung (z. B. zuhause) statt aus dem Rechenzentrum läuft."
+        "Das lässt sich im Proxy nicht umgehen. Manchmal klappt es, wenn der Proxy von einer privaten Internetverbindung statt aus einem Rechenzentrum läuft."
       );
     }
 
-    const out = { "content-type": type, "x-content-type-options": "nosniff", "referrer-policy": "same-origin" };
+    const out = { "content-type": type };
     for (const h of ["content-range", "accept-ranges", "content-disposition", "cache-control", "last-modified", "etag"]) {
       if (upstream.headers.get(h)) out[h] = upstream.headers.get(h);
     }
     if (NO_JS) out["content-security-policy"] = "script-src 'none'; object-src 'none'";
 
     if (isHtml || isCss) {
-      const buf = Buffer.from(await upstream.arrayBuffer());
+      const buf = Buffer.from(await timeoutAfter(TEXT_BODY_TIMEOUT_MS, upstream.arrayBuffer()));
       if (buf.length > MAX_TEXT_BYTES) throw new Error("Seite zu groß.");
       let payload;
       if (isHtml) {
@@ -833,19 +932,30 @@ const server = http.createServer(async (req, res) => {
         payload = Buffer.from(rewriteCss(decodeBuf(buf, type), target.href));
         out["content-type"] = "text/css; charset=utf-8";
       }
-      res.writeHead(upstream.status, withCookies(out));
-      return res.end(req.method === "HEAD" ? undefined : payload);
+      return await sendBuf(req, res, upstream.status, withCookies(out), payload);
     }
 
     // Alles andere (Bilder, Audio, WASM, Spieldaten …) wird gestreamt.
-    if (!upstream.headers.get("content-encoding") && upstream.headers.get("content-length")) {
+    const gz = upstream.status === 200 && acceptsGzip(req) && compressible(type) && req.method !== "HEAD";
+    if (gz) {
+      out["content-encoding"] = "gzip";
+      out.vary = "Accept-Encoding";
+    } else if (!upstream.headers.get("content-encoding") && upstream.headers.get("content-length")) {
       out["content-length"] = upstream.headers.get("content-length");
     }
     res.writeHead(upstream.status, withCookies(out));
     if (!upstream.body || req.method === "HEAD") return res.end();
-    Readable.fromWeb(upstream.body).on("error", () => res.destroy()).pipe(res);
+    const src = Readable.fromWeb(upstream.body);
+    src.on("error", () => res.destroy());
+    if (gz) {
+      const z = zlib.createGzip();
+      z.on("error", () => res.destroy());
+      src.pipe(z).pipe(res);
+    } else {
+      src.pipe(res);
+    }
   } catch (e) {
-    console.log(`[ERR] ${req.method} ${target ? target.href : req.url} – ${e.message}`);
+    log(`[ERR] ${req.method} ${target ? target.href : req.url} – ${e.message}`);
     if (res.headersSent) return res.destroy();
     const timeout = e.name === "AbortError" || e.name === "TimeoutError" || /timeout/.test(e.message || "");
     sendError(res, 502, timeout ? "Zeitüberschreitung beim Laden der Seite." : e.message);
@@ -861,6 +971,7 @@ server.on("upgrade", (req, socket, head) => {
       if (u.pathname !== "/__ws") throw new Error("bad path");
       const t = new URL(u.searchParams.get("url"));
       if (!/^(ws|wss|http|https):$/.test(t.protocol)) throw new Error("bad protocol");
+      if (isTracker(t.hostname)) throw new Error("blocked");
       await assertPublicHost(t.hostname);
       const secure = /^(wss|https):$/.test(t.protocol);
       const port = Number(t.port) || (secure ? 443 : 80);
@@ -871,8 +982,9 @@ server.on("upgrade", (req, socket, head) => {
       socket.on("error", () => up.destroy());
       up.once(secure ? "secureConnect" : "connect", () => {
         const h = { ...req.headers, host: t.host, origin: t.origin.replace(/^ws/, "http") };
-        delete h.authorization;
-        delete h.cookie;
+        for (const k of ["authorization", "cookie", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded", "via", "referer", "user-agent", "accept-language"]) delete h[k];
+        h["user-agent"] = UA;
+        h["accept-language"] = ACCEPT_LANG;
         let raw = `GET ${t.pathname}${t.search} HTTP/1.1\r\n`;
         for (const [k, v] of Object.entries(h)) raw += `${k}: ${v}\r\n`;
         up.write(raw + "\r\n");
@@ -886,6 +998,11 @@ server.on("upgrade", (req, socket, head) => {
   })();
 });
 
+server.keepAliveTimeout = 65000; // länger als typische Hosting-Proxys, vermeidet 502-Fehler
+server.headersTimeout = 70000;
+process.on("uncaughtException", (e) => log("[uncaught]", e.message));
+process.on("unhandledRejection", (e) => log("[unhandled]", e && e.message));
+
 server.listen(PORT, () =>
-  console.log(`${NAME} läuft auf http://localhost:${PORT}${PASSWORD ? " (Passwortschutz an)" : ""}${NO_JS ? " (ohne JS)" : ""}`)
+  console.log(`${NAME} läuft auf http://localhost:${PORT}${PASSWORD ? " · Passwortschutz an" : ""}${NO_JS ? " · ohne JS" : ""}${LOG ? " · Logging an" : " · keine Protokolle"}`)
 );
