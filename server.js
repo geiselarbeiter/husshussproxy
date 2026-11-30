@@ -849,7 +849,7 @@ const server = http.createServer(async (req, res) => {
       let qv = reqUrl.searchParams.get("q");
       if (req.method === "POST") qv = new URLSearchParams((await readBody(req, 65536)).toString()).get("q");
       const resolved = resolveQuery(qv);
-      if (!resolved) throw new Error("Bitte eine Adresse oder einen Suchbegriff eingeben.");
+      if (!resolved) throw new Error("Bitte eine Adresse. (Ganzer Link)");
       res.writeHead(302, { location: proxify(normalizeInput(resolved).href), "cache-control": "no-store" });
       return res.end();
     } catch (e) {
