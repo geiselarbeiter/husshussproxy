@@ -1,9 +1,10 @@
-// Huss Huss Hub – Web-Proxy v3 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v4 · Node.js 18+, keine Abhängigkeiten.
 // Start: node server.js  →  http://localhost:3000
 // Optionale Umgebungsvariablen:
 //   PORT=3000            Port
 //   PROXY_PASSWORD=...   Passwortschutz (Browser-Login, Benutzername egal)
 //   NO_JS=1              Skripte der Zielseiten entfernen (sicherer, weniger kompatibel)
+//   SPOOF_PATH=0         URL-Leiste nicht auf den echten Pfad der Zielseite setzen
 const http = require("http");
 const tlsMod = require("tls");
 const dns = require("dns").promises;
@@ -17,6 +18,7 @@ const MAX_TEXT_BYTES = 25 * 1024 * 1024; // nur für HTML/CSS (wird umgeschriebe
 const CONNECT_TIMEOUT_MS = 20000;
 const PASSWORD = process.env.PROXY_PASSWORD || "";
 const NO_JS = process.env.NO_JS === "1";
+const SPOOF = process.env.SPOOF_PATH !== "0";
 const ALLOW_PRIVATE = process.env.ALLOW_PRIVATE === "1"; // nur für lokale Tests!
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
@@ -28,12 +30,18 @@ const ENT = { amp: "&", quot: '"', lt: "<", gt: ">", apos: "'", "#39": "'", "#x2
 const decodeEntities = (s) => s.replace(/&(amp|quot|lt|gt|apos|#39|#x27|#x2F|#47|#38|#x26);/gi, (m, e) => ENT[e.toLowerCase()]);
 
 // Schema: /p/<http|https>/<host[:port]>/<pfad>?<query>
-// Relative Pfade in Seiten, CSS, JS-Modulen und iframes lösen dadurch von selbst richtig auf.
 const proxify = (abs) => {
   const u = new URL(abs);
   return `/p/${u.protocol.slice(0, -1)}/${u.host}${u.pathname}${u.search}${u.hash}`;
 };
 const PROXY_PATH_RE = /^\/p\/(https?)\/([^/?#]+)([^?#]*)(\?[^#]*)?/;
+
+const FAVICON_SVG =
+  "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>" +
+  "<stop offset='0' stop-color='#8b7bff'/><stop offset='1' stop-color='#40c4ff'/></linearGradient></defs>" +
+  "<rect width='64' height='64' rx='18' fill='url(#g)'/>" +
+  "<text x='32' y='45' font-size='34' text-anchor='middle' fill='white' font-family='Arial' font-weight='800'>H</text></svg>";
+const FAVICON = "data:image/svg+xml," + encodeURIComponent(FAVICON_SVG);
 
 // ---------- Sicherheit ----------
 function isPrivateIp(ip) {
@@ -78,7 +86,6 @@ function normalizeInput(raw) {
   return url;
 }
 
-// Adresse oder Suchbegriff → echte URL
 function resolveQuery(q) {
   q = (q || "").trim();
   if (!q) return null;
@@ -86,6 +93,64 @@ function resolveQuery(q) {
   if (!/\s/.test(q) && /^[^\s/]+\.[a-z]{2,}(:\d+)?([/?#].*)?$/i.test(q)) return "https://" + q;
   return "https://duckduckgo.com/html/?q=" + encodeURIComponent(q);
 }
+
+// ---------- Cookies ----------
+// Browser ↔ Proxy: hhh_sid (Sitzung), hhh_t (zuletzt geöffnete Seite, für Notfall-Zuordnung).
+// Proxy ↔ Zielseiten: eigener Cookie-Speicher pro Sitzung (Zielseiten-Cookies landen nie im Browser).
+function parseCookies(h) {
+  const o = {};
+  (h || "").split(/;\s*/).forEach((p) => {
+    const i = p.indexOf("=");
+    if (i > 0) o[p.slice(0, i)] = p.slice(i + 1);
+  });
+  return o;
+}
+function cookieStr(req, name, value, maxAge) {
+  const secure = req.socket.encrypted || req.headers["x-forwarded-proto"] === "https";
+  return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax${maxAge != null ? `; Max-Age=${maxAge}` : ""}${secure ? "; Secure" : ""}`;
+}
+
+const SESSIONS = new Map();
+function getSession(id) {
+  let s = id && SESSIONS.get(id);
+  if (!s) s = { id: crypto.randomBytes(16).toString("hex"), jar: [] };
+  SESSIONS.delete(s.id);
+  SESSIONS.set(s.id, s);
+  while (SESSIONS.size > 1000) SESSIONS.delete(SESSIONS.keys().next().value);
+  return s;
+}
+const hostMatch = (host, c) => (c.hostOnly ? host === c.domain : host === c.domain || host.endsWith("." + c.domain));
+function storeCookies(sess, host, list) {
+  for (const sc of list) {
+    const [nv, ...attrs] = sc.split(";");
+    const i = nv.indexOf("=");
+    if (i <= 0) continue;
+    const c = { name: nv.slice(0, i).trim(), value: nv.slice(i + 1).trim(), domain: host.toLowerCase(), hostOnly: true, path: "/", expires: null, secure: false };
+    for (const a of attrs) {
+      const [k, ...v] = a.trim().split("=");
+      const key = k.toLowerCase();
+      const val = v.join("=").trim();
+      if (key === "domain" && val) { c.domain = val.replace(/^\./, "").toLowerCase(); c.hostOnly = false; }
+      else if (key === "path" && val.startsWith("/")) c.path = val;
+      else if (key === "max-age") { const n = parseInt(val, 10); if (!isNaN(n)) c.expires = Date.now() + n * 1000; }
+      else if (key === "expires" && c.expires === null) { const d = Date.parse(val); if (!isNaN(d)) c.expires = d; }
+      else if (key === "secure") c.secure = true;
+    }
+    if (!c.hostOnly && !(host === c.domain || host.endsWith("." + c.domain))) continue;
+    sess.jar = sess.jar.filter((x) => !(x.name === c.name && x.domain === c.domain && x.path === c.path));
+    if (c.expires !== null && c.expires <= Date.now()) continue;
+    sess.jar.push(c);
+  }
+  if (sess.jar.length > 200) sess.jar.splice(0, sess.jar.length - 200);
+}
+function cookieHeader(sess, url) {
+  const now = Date.now();
+  return sess.jar
+    .filter((c) => (c.expires === null || c.expires > now) && hostMatch(url.hostname, c) && url.pathname.startsWith(c.path) && (!c.secure || url.protocol === "https:"))
+    .map((c) => `${c.name}=${c.value}`)
+    .join("; ");
+}
+const getSetCookie = (h) => (typeof h.getSetCookie === "function" ? h.getSetCookie() : []);
 
 // ---------- Umschreiben ----------
 function toProxy(v, base) {
@@ -115,10 +180,34 @@ function rewriteCss(css, base) {
   return css;
 }
 
-// === Läuft im Browser der Zielseite (auch in iframes): biegt dynamische Anfragen auf den Proxy um ===
-function shimMain(B) {
+// === Läuft im Browser der Zielseite (auch in iframes) ===
+function shimMain(B, SPOOF, NAME) {
   var ORIGIN = location.origin;
+  var REAL = new URL(B);
+  var isTop = window.top === window.self;
+  var spoof = SPOOF && isTop;
   var PROXIED = /^\/p\/https?\/[^\/?#]+/;
+  window.__hhhOrigin = REAL.origin;
+  window.__hhhURL = B;
+
+  if (isTop) {
+    // Fenster merkt sich die Zielseite (für Reload/Navigation auf "/pfad" ohne /p/-Präfix)
+    try { window.name = "__hhh:" + REAL.origin; } catch (e) {}
+    // URL-Leiste zeigt den echten Pfad, damit Single-Page-Apps (Router) richtig starten
+    if (spoof) {
+      try { history.replaceState(history.state, "", REAL.pathname + REAL.search + location.hash); } catch (e) {}
+    }
+    // Tab-Titel bleibt fest
+    try {
+      Object.defineProperty(Document.prototype, "title", {
+        get: function () { return NAME; },
+        set: function () {},
+        configurable: true,
+      });
+    } catch (e) {}
+  }
+  function base() { return spoof ? REAL.origin + location.pathname + location.search : B; }
+
   function px(u) {
     try {
       if (u == null) return u;
@@ -132,7 +221,7 @@ function shimMain(B) {
           u = x.pathname + x.search + x.hash;
         }
       }
-      var a = new URL(u, B);
+      var a = new URL(u, base());
       if (!/^https?:$/.test(a.protocol)) return u;
       return "/p/" + a.protocol.slice(0, -1) + "/" + a.host + a.pathname + a.search + a.hash;
     } catch (e) {
@@ -187,19 +276,58 @@ function shimMain(B) {
   window.Audio = function (u) { var a = new OA(); if (u != null) a.src = px(u); return a; };
   window.Audio.prototype = OA.prototype;
 
-  // WebSocket über /ws tunneln
   var OWS = window.WebSocket;
   if (OWS) {
     var PWS = function (u, p) {
       var a;
-      try { a = new URL(u, B); } catch (e) { return p === undefined ? new OWS(u) : new OWS(u, p); }
-      var pu = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws?url=" + encodeURIComponent(a.href);
+      try { a = new URL(u, base()); } catch (e) { return p === undefined ? new OWS(u) : new OWS(u, p); }
+      var pu = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/__ws?url=" + encodeURIComponent(a.href);
       return p === undefined ? new OWS(pu) : new OWS(pu, p);
     };
     PWS.prototype = OWS.prototype;
     ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (k) { PWS[k] = OWS[k]; });
     window.WebSocket = PWS;
   }
+
+  // postMessage zwischen Seite und eingebettetem Spiel: Herkunftsprüfungen sollen weiter klappen
+  var opm = window.postMessage;
+  window.postMessage = function (m, a) {
+    var args = [m];
+    if (arguments.length > 1) {
+      try {
+        if (typeof a === "string") { if (a !== "*" && a !== "/") a = ORIGIN; }
+        else if (a && typeof a === "object" && a.targetOrigin && a.targetOrigin !== "*" && a.targetOrigin !== "/") {
+          a = Object.assign({}, a, { targetOrigin: ORIGIN });
+        }
+      } catch (e) {}
+      args.push(a);
+    }
+    if (arguments.length > 2) args.push(arguments[2]);
+    return opm.apply(this, args);
+  };
+  try {
+    var od = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "origin");
+    Object.defineProperty(MessageEvent.prototype, "origin", {
+      configurable: true,
+      get: function () {
+        var o = od.get.call(this);
+        if (o !== ORIGIN) return o;
+        try { var s = this.source; if (s && s.__hhhOrigin) return s.__hhhOrigin; } catch (e) {}
+        return o;
+      },
+    });
+  } catch (e) {}
+  // document.referrer in iframes = echte Adresse der einbettenden Seite
+  try {
+    var rd = Object.getOwnPropertyDescriptor(Document.prototype, "referrer");
+    Object.defineProperty(Document.prototype, "referrer", {
+      configurable: true,
+      get: function () {
+        try { if (window.parent !== window && window.parent.__hhhURL) return window.parent.__hhhURL; } catch (e) {}
+        return rd.get.call(this);
+      },
+    });
+  } catch (e) {}
 
   var osa = Element.prototype.setAttribute;
   var URL_ATTRS = { src: 1, href: 1, poster: 1, "data-src": 1, "data-original": 1, "data-lazy-src": 1 };
@@ -235,8 +363,21 @@ function shimMain(B) {
   ["pushState", "replaceState"].forEach(function (m) {
     var o = history[m];
     history[m] = function (s, t, u) {
-      try { return u == null ? o.call(history, s, t) : o.call(history, s, t, px(u)); }
-      catch (e) { return o.call(history, s, t); }
+      try {
+        if (u == null) return o.call(history, s, t);
+        if (spoof) {
+          var s2 = String(u);
+          if (/^https?:\/\//i.test(s2)) {
+            var x = new URL(s2);
+            if (x.origin !== REAL.origin && x.origin !== ORIGIN) return o.call(history, s, t);
+            s2 = x.pathname + x.search + x.hash;
+          }
+          return o.call(history, s, t, s2);
+        }
+        return o.call(history, s, t, px(u));
+      } catch (e) {
+        return o.call(history, s, t);
+      }
     };
   });
   try {
@@ -245,13 +386,12 @@ function shimMain(B) {
     }
   } catch (e) {}
 
-  // Formulare
   document.addEventListener("submit", function (e) {
     try {
       var f = e.target;
       if (e.defaultPrevented || !f || f.tagName !== "FORM") return;
       var act = f.getAttribute("action") || "";
-      var real = unpx(act) || new URL(act || B, B).href;
+      var real = unpx(act) || new URL(act || base(), base()).href;
       if ((f.method || "get").toLowerCase() === "post") {
         osa.call(f, "action", px(real));
         return;
@@ -263,9 +403,11 @@ function shimMain(B) {
     } catch (err) {}
   }, false);
 
-  // nachträglich eingefügte Elemente (innerHTML & Co.)
+  // nachträglich eingefügte Elemente; fremde <title>/Favicons werden entfernt
   function fix(el) {
     if (!el || el.nodeType !== 1) return;
+    if (el instanceof HTMLTitleElement && !el.hasAttribute("data-hhh")) { el.remove(); return; }
+    if (el instanceof HTMLLinkElement && /icon/i.test(el.getAttribute("rel") || "") && !el.hasAttribute("data-hhh")) { el.remove(); return; }
     var list = [el].concat([].slice.call(el.querySelectorAll("[src],[href],[srcset],[poster],[data-src]")));
     list.forEach(function (n) {
       ["src", "href", "poster", "data-src"].forEach(function (a) {
@@ -282,7 +424,7 @@ function shimMain(B) {
 }
 const SHIM_SRC = shimMain.toString();
 
-// === Schwebende Leiste (nur im obersten Fenster, nicht in iframes) ===
+// === Schwebende Leiste (nur im obersten Fenster) ===
 function barMain(B) {
   if (window.top !== window.self) return;
   var CSS =
@@ -324,16 +466,16 @@ function barMain(B) {
     root.innerHTML = "<style>" + CSS + "</style>" + HTML;
     var $ = function (id) { return root.getElementById(id); };
     $("u").value = B;
-    $("u").addEventListener("keydown", function (e) {
-      e.stopPropagation();
-      if (e.key === "Enter") location.href = "/go?q=" + encodeURIComponent($("u").value);
+    ["keydown", "keyup", "keypress"].forEach(function (ev) {
+      $("u").addEventListener(ev, function (e) {
+        e.stopPropagation();
+        if (ev === "keydown" && e.key === "Enter") location.href = "/__go?q=" + encodeURIComponent($("u").value);
+      });
     });
-    $("u").addEventListener("keyup", function (e) { e.stopPropagation(); });
-    $("u").addEventListener("keypress", function (e) { e.stopPropagation(); });
     $("b").onclick = function () { history.back(); };
     $("f").onclick = function () { history.forward(); };
     $("r").onclick = function () { location.reload(); };
-    $("h").onclick = function () { location.href = "/"; };
+    $("h").onclick = function () { location.href = "/__hub"; };
     $("fs").onclick = function () {
       var d = document;
       if (d.fullscreenElement) d.exitFullscreen();
@@ -365,6 +507,8 @@ function rewriteHtml(html, base, topLevel) {
     .replace(/<base\b[^>]*>/gi, "")
     .replace(/<meta[^>]+http-equiv=["']?content-security-policy["']?[^>]*>/gi, "")
     .replace(/<meta[^>]+name=["']?referrer["']?[^>]*>/gi, "")
+    .replace(/<title\b[^>]*>[\s\S]*?<\/title\s*>/i, "") // Titel der Zielseite entfernen
+    .replace(/<link\b[^>]*\brel\s*=\s*["']?[^"'>]*icon[^>]*>/gi, "") // Favicons der Zielseite entfernen
     .replace(/\s(?:integrity|nonce)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
 
   const ATTR = "href|src|poster|data-src|data-original|data-lazy-src|data-lazy|data-url|data-image";
@@ -388,12 +532,13 @@ function rewriteHtml(html, base, topLevel) {
   html = rewriteCss(html, base);
 
   const j = JSON.stringify(base).replace(/</g, "\\u003c");
-  let inject = NO_JS ? "" : `<script>(${SHIM_SRC})(${j});</script>`;
+  let inject = `<title data-hhh>${NAME}</title><link rel="icon" type="image/svg+xml" data-hhh href="${FAVICON}">`;
+  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)});</script>`;
   if (topLevel && !NO_JS) inject += `<script>(${BAR_SRC})(${j});</script>`;
   html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (m) => m + inject) : inject + html;
 
   if (topLevel && NO_JS) {
-    const pill = `<a href="/" style="position:fixed;top:10px;left:10px;z-index:2147483647;background:#14161f;color:#cfd4ff;font:600 13px system-ui;padding:8px 12px;border-radius:12px;text-decoration:none">← ${NAME}</a>`;
+    const pill = `<a href="/__hub" style="position:fixed;top:10px;left:10px;z-index:2147483647;background:#14161f;color:#cfd4ff;font:600 13px system-ui;padding:8px 12px;border-radius:12px;text-decoration:none">← ${NAME}</a>`;
     html = /<body[^>]*>/i.test(html) ? html.replace(/<body[^>]*>/i, (m) => m + pill) : html + pill;
   }
   return html;
@@ -406,9 +551,6 @@ function decodeBuf(buf, type) {
 }
 
 // ---------- Oberfläche ----------
-const FAVICON =
-  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%238b7bff'/%3E%3Cstop offset='1' stop-color='%2340c4ff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='18' fill='url(%23g)'/%3E%3Ctext x='32' y='45' font-size='34' text-anchor='middle' fill='white' font-family='Arial' font-weight='800'%3EH%3C/text%3E%3C/svg%3E";
-
 const BASE_CSS = `
 :root{color-scheme:dark;--bg:#0b0d14;--card:rgba(255,255,255,.055);--line:rgba(255,255,255,.1);--txt:#eef0ff;--mut:#9aa1c7;--a:#8b7bff;--b:#40c4ff}
 *{box-sizing:border-box}
@@ -425,9 +567,16 @@ const SITES = [
   ["🧩", "itch.io", "https://itch.io/games/html5"],
 ];
 
-const INDEX = `<!doctype html><html lang="de"><head><meta charset="utf-8">
+// Weiterleitung auf die zuletzt geöffnete Seite dieses Tabs (window.name) – oder Startseite
+const RESUME_JS =
+  'try{var n=window.name;if(n&&n.indexOf("__hhh:")===0){var o=n.slice(6),i=o.indexOf("://");' +
+  'if(i>0){location.replace("/p/"+o.slice(0,i)+"/"+o.slice(i+3)+location.pathname+location.search+location.hash);}}}catch(e){}';
+
+function indexHtml(resume) {
+  return `<!doctype html><html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${NAME}</title><link rel="icon" href="${FAVICON}">
+<title>${NAME}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}">
+<script>${resume ? RESUME_JS : 'try{window.name="";}catch(e){}'}</script>
 <style>${BASE_CSS}
 main{width:min(760px,92vw);margin:0 auto;padding:12vh 0 40px;text-align:center}
 .logo{width:76px;height:76px;margin:0 auto 18px;border-radius:24px;display:grid;place-items:center;font-size:40px;font-weight:800;
@@ -460,16 +609,16 @@ footer{margin-top:44px;color:var(--mut);font-size:12.5px;line-height:1.6}
 <div class="logo">H</div>
 <h1>${NAME}</h1>
 <p class="tag">Dein Tor ins Netz – Adresse eingeben oder einfach suchen.</p>
-<form action="/go" method="get">
+<form action="/__go" method="get">
 <span class="ic">🔍</span>
 <input name="q" placeholder="Suche oder Adresse eingeben …" autofocus required autocomplete="off" spellcheck="false">
 <button>Los</button>
 </form>
 <div class="grid">
-${SITES.map(([i, n, u]) => `<a class="card" href="/go?q=${encodeURIComponent(u)}"><span class="ico">${i}</span>${n}</a>`).join("\n")}
+${SITES.map(([i, n, u]) => `<a class="card" href="/__go?q=${encodeURIComponent(u)}"><span class="ico">${i}</span>${n}</a>`).join("\n")}
 </div>
 <section id="recent" hidden><h2><span>Zuletzt besucht</span><button id="clear">Verlauf löschen</button></h2><div id="rlist"></div></section>
-<footer>Cookies &amp; Logins werden nicht weitergegeben. Spiele laufen je nach Seite unterschiedlich gut.</footer>
+<footer>Seitentitel und Symbol im Tab bleiben immer „${NAME}“. Spiele laufen je nach Seite unterschiedlich gut.</footer>
 </main>
 <script>
 (function(){
@@ -479,40 +628,60 @@ ${SITES.map(([i, n, u]) => `<a class="card" href="/go?q=${encodeURIComponent(u)}
   if(!r.length)return;
   box.hidden=false;
   r.forEach(function(u){
-    var a=document.createElement("a");a.className="chip";a.href="/go?q="+encodeURIComponent(u);a.title=u;
+    var a=document.createElement("a");a.className="chip";a.href="/__go?q="+encodeURIComponent(u);a.title=u;
     try{a.textContent=new URL(u).host;}catch(e){a.textContent=u;}
     list.appendChild(a);
   });
   document.getElementById("clear").onclick=function(){try{localStorage.removeItem("hhh_recent");}catch(e){}box.hidden=true;};
 })();
 </script></body></html>`;
+}
+const INDEX_RESUME = indexHtml(true);
+const INDEX_HUB = indexHtml(false);
+
+// Kleine Seite für Navigationen auf "/irgendwas" ohne /p/-Präfix (z. B. location.href = "/spiel")
+const BOOTSTRAP = `<!doctype html><meta charset="utf-8"><title>${NAME}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}">
+<body style="background:#0b0d14"><script>${RESUME_JS}location.replace("/__hub");</script>`;
 
 function sendError(res, code, msg) {
   res.writeHead(code, { "content-type": "text/html; charset=utf-8" });
   res.end(`<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${NAME} – Fehler</title><link rel="icon" href="${FAVICON}"><style>${BASE_CSS}
+<title>${NAME}</title><link rel="icon" type="image/svg+xml" href="${FAVICON}"><style>${BASE_CSS}
 .box{width:min(520px,90vw);margin:18vh auto;padding:32px;border-radius:22px;background:var(--card);border:1px solid var(--line);text-align:center}
-h2{margin:0 0 8px}p{color:var(--mut);margin:0 0 22px}
+h2{margin:0 0 8px}p{color:var(--mut);margin:0 0 22px;line-height:1.5}
 a{display:inline-block;padding:11px 22px;border-radius:14px;background:linear-gradient(135deg,var(--a),var(--b));color:#fff;text-decoration:none;font-weight:600}
-</style></head><body><div class="box"><div style="font-size:44px">😵</div><h2>Das hat nicht geklappt</h2><p>${esc(msg)}</p><a href="/">Zur Startseite</a></div></body></html>`);
+</style></head><body><div class="box"><div style="font-size:44px">😵</div><h2>Das hat nicht geklappt</h2><p>${esc(msg)}</p><a href="/__hub">Zur Startseite</a></div></body></html>`);
 }
 
-// Root-relative Anfragen (z. B. "/img/x.png"), die am Proxy vorbeilaufen:
-// über den Referer der echten Seite zuordnen und umleiten.
-function fallback(req, res) {
+function validOrigin(o) {
+  try { const u = new URL(o); return /^https?:$/.test(u.protocol) ? u.origin : null; } catch { return null; }
+}
+
+// Anfragen außerhalb von /p/: Navigationen → Bootstrap (window.name); Teilressourcen → Referer/Cookie
+function fallback(req, res, cookies) {
+  const dest = req.headers["sec-fetch-dest"];
+  const accept = req.headers.accept || "";
+  const isDoc = dest === "document" || (!dest && /text\/html/.test(accept) && !req.headers.referer);
+  if (isDoc) {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    return res.end(BOOTSTRAP);
+  }
+  let origin = null;
   try {
-    const ref = new URL(req.headers.referer || "");
-    const m = PROXY_PATH_RE.exec(ref.pathname);
-    if (m) {
-      const target = `${m[1]}://${m[2]}${req.url}`;
-      res.writeHead(307, { location: proxify(target) });
-      return res.end();
-    }
+    const m = PROXY_PATH_RE.exec(new URL(req.headers.referer || "").pathname);
+    if (m) origin = validOrigin(`${m[1]}://${m[2]}`);
   } catch {}
+  if (!origin && cookies.hhh_t) {
+    try { origin = validOrigin(decodeURIComponent(cookies.hhh_t)); } catch {}
+  }
+  if (origin) {
+    res.writeHead(307, { location: proxify(origin + req.url) });
+    return res.end();
+  }
   sendError(res, 404, "Seite nicht gefunden.");
 }
 
-// Echte URL der einbettenden Seite aus dem Referer (für Hotlink-Schutz/CORS auf Spiele-CDNs)
+// Echte URL der einbettenden Seite (für Hotlink-Schutz/CORS auf Spiele-CDNs)
 function realReferer(req) {
   try {
     const ref = new URL(req.headers.referer || "");
@@ -541,15 +710,23 @@ const server = http.createServer(async (req, res) => {
     return res.end("Login nötig");
   }
   const reqUrl = new URL(req.url, "http://localhost");
+  const cookies = parseCookies(req.headers.cookie);
 
-  if (reqUrl.pathname === "/") {
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    return res.end(INDEX);
+  if (reqUrl.pathname === "/favicon.ico") {
+    res.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" });
+    return res.end(FAVICON_SVG);
   }
-  if (reqUrl.pathname === "/go" || reqUrl.pathname === "/proxy") {
+  if (reqUrl.pathname === "/__hub") {
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "set-cookie": [cookieStr(req, "hhh_t", "", 0)],
+    });
+    return res.end(INDEX_HUB);
+  }
+  if (reqUrl.pathname === "/__go") {
     try {
-      const raw = reqUrl.searchParams.get("q") ?? reqUrl.searchParams.get("url");
-      const resolved = resolveQuery(raw);
+      const resolved = resolveQuery(reqUrl.searchParams.get("q"));
       if (!resolved) throw new Error("Bitte eine Adresse oder einen Suchbegriff eingeben.");
       res.writeHead(302, { location: proxify(normalizeInput(resolved).href) });
       return res.end();
@@ -559,7 +736,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   const m = PROXY_PATH_RE.exec(req.url);
-  if (!m) return fallback(req, res);
+  if (!m) {
+    if (reqUrl.pathname === "/") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      return res.end(INDEX_RESUME);
+    }
+    return fallback(req, res, cookies);
+  }
   if (!m[3]) {
     res.writeHead(302, { location: `/p/${m[1]}/${m[2]}/${m[4] || ""}` });
     return res.end();
@@ -567,10 +750,18 @@ const server = http.createServer(async (req, res) => {
 
   const ac = new AbortController();
   res.on("close", () => ac.abort());
+  const sess = getSession(cookies.hhh_sid);
+  const setCookies = [];
+  if (cookies.hhh_sid !== sess.id) setCookies.push(cookieStr(req, "hhh_sid", sess.id, 60 * 60 * 24 * 30));
+  const withCookies = (o) => (setCookies.length ? { ...o, "set-cookie": setCookies } : o);
+
+  let target;
   try {
-    const target = new URL(`${m[1]}://${m[2]}${m[3]}${m[4] || ""}`);
+    target = new URL(`${m[1]}://${m[2]}${m[3]}${m[4] || ""}`);
     await assertPublicHost(target.hostname);
 
+    const dest = req.headers["sec-fetch-dest"];
+    const isNav = dest === "document" || (!dest && /text\/html/.test(req.headers.accept || ""));
     const refReal = realReferer(req);
     const headers = {
       "user-agent": UA,
@@ -578,10 +769,13 @@ const server = http.createServer(async (req, res) => {
       "accept-language": req.headers["accept-language"] || "en",
       referer: refReal || target.origin + "/",
     };
+    if (isNav) headers["upgrade-insecure-requests"] = "1";
     if (req.headers.range) headers.range = req.headers.range;
     if (req.headers.origin || !["GET", "HEAD"].includes(req.method)) {
       headers.origin = refReal ? new URL(refReal).origin : target.origin;
     }
+    const ch = cookieHeader(sess, target);
+    if (ch) headers.cookie = ch;
     let body;
     if (!["GET", "HEAD"].includes(req.method)) {
       body = await readBody(req, 8 * 1024 * 1024);
@@ -595,64 +789,76 @@ const server = http.createServer(async (req, res) => {
     } finally {
       clearTimeout(timer);
     }
+    storeCookies(sess, target.hostname, getSetCookie(upstream.headers));
+    if (upstream.status >= 400) console.log(`[${upstream.status}] ${req.method} ${target.href}`);
 
     if (upstream.status >= 300 && upstream.status < 400 && upstream.headers.get("location")) {
       const loc = new URL(upstream.headers.get("location"), target).href;
-      res.writeHead(upstream.status, { location: proxify(loc) });
+      res.writeHead(upstream.status, withCookies({ location: proxify(loc) }));
       return res.end();
     }
 
     const type = upstream.headers.get("content-type") || "application/octet-stream";
+    const isHtml = /text\/html|application\/xhtml/i.test(type);
+    const isCss = /text\/css/i.test(type);
+
+    // Bot-Schutz erkannt (z. B. Cloudflare-Challenge)? Dann verständliche Meldung statt kaputter Seite.
+    const srv = (upstream.headers.get("server") || "").toLowerCase();
+    if (isHtml && [403, 429, 503].includes(upstream.status) && (upstream.headers.get("cf-mitigated") || srv.includes("cloudflare"))) {
+      throw new Error(
+        `${target.host} blockiert Anfragen von diesem Server (Bot-Schutz, Status ${upstream.status}). ` +
+        "Das lässt sich im Proxy nicht umgehen. Manchmal klappt es, wenn der Proxy von einer privaten Internetverbindung (z. B. zuhause) statt aus dem Rechenzentrum läuft."
+      );
+    }
+
     const out = { "content-type": type, "x-content-type-options": "nosniff", "referrer-policy": "same-origin" };
     for (const h of ["content-range", "accept-ranges", "content-disposition", "cache-control", "last-modified", "etag"]) {
       if (upstream.headers.get(h)) out[h] = upstream.headers.get(h);
     }
     if (NO_JS) out["content-security-policy"] = "script-src 'none'; object-src 'none'";
 
-    const isHtml = /text\/html|application\/xhtml/i.test(type);
-    const isCss = /text\/css/i.test(type);
-
     if (isHtml || isCss) {
       const buf = Buffer.from(await upstream.arrayBuffer());
       if (buf.length > MAX_TEXT_BYTES) throw new Error("Seite zu groß.");
       let payload;
       if (isHtml) {
-        const dest = req.headers["sec-fetch-dest"];
         const topLevel = !["iframe", "frame", "embed", "object"].includes(dest);
         payload = Buffer.from(rewriteHtml(decodeBuf(buf, type), target.href, topLevel));
         out["content-type"] = "text/html; charset=utf-8";
-        delete out["cache-control"];
+        out["cache-control"] = "no-store";
         delete out.etag;
         delete out["last-modified"];
+        if (topLevel && isNav) setCookies.push(cookieStr(req, "hhh_t", encodeURIComponent(target.origin), null));
       } else {
         payload = Buffer.from(rewriteCss(decodeBuf(buf, type), target.href));
         out["content-type"] = "text/css; charset=utf-8";
       }
-      res.writeHead(upstream.status, out);
+      res.writeHead(upstream.status, withCookies(out));
       return res.end(req.method === "HEAD" ? undefined : payload);
     }
 
-    // Alles andere (Bilder, Audio, WASM, Spieldaten …) wird gestreamt – keine Größenbegrenzung im Speicher.
+    // Alles andere (Bilder, Audio, WASM, Spieldaten …) wird gestreamt.
     if (!upstream.headers.get("content-encoding") && upstream.headers.get("content-length")) {
       out["content-length"] = upstream.headers.get("content-length");
     }
-    res.writeHead(upstream.status, out);
+    res.writeHead(upstream.status, withCookies(out));
     if (!upstream.body || req.method === "HEAD") return res.end();
     Readable.fromWeb(upstream.body).on("error", () => res.destroy()).pipe(res);
   } catch (e) {
+    console.log(`[ERR] ${req.method} ${target ? target.href : req.url} – ${e.message}`);
     if (res.headersSent) return res.destroy();
     const timeout = e.name === "AbortError" || e.name === "TimeoutError" || /timeout/.test(e.message || "");
     sendError(res, 502, timeout ? "Zeitüberschreitung beim Laden der Seite." : e.message);
   }
 });
 
-// WebSocket-Tunnel: /ws?url=wss://...
+// WebSocket-Tunnel: /__ws?url=wss://...
 server.on("upgrade", (req, socket, head) => {
   (async () => {
     try {
       if (!authorized(req)) { socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n"); return; }
       const u = new URL(req.url, "http://x");
-      if (u.pathname !== "/ws") throw new Error("bad path");
+      if (u.pathname !== "/__ws") throw new Error("bad path");
       const t = new URL(u.searchParams.get("url"));
       if (!/^(ws|wss|http|https):$/.test(t.protocol)) throw new Error("bad protocol");
       await assertPublicHost(t.hostname);
