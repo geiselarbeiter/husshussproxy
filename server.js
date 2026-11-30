@@ -11,6 +11,7 @@
 //   RATE_LIMIT=6000      Max. Anfragen pro Minute und IP
 //   LOG=1                Fehler mit Adresse ins Log schreiben (Standard: keine Protokolle)
 const http = require("http");
+const fs = require("fs");
 const tlsMod = require("tls");
 const dns = require("dns").promises;
 const net = require("net");
@@ -709,15 +710,29 @@ input{flex:1;min-width:0;padding:15px 16px;border:0;background:transparent;color
 button{padding:0 24px;border:0;background:var(--btn);color:var(--btnfg);font:inherit;font-weight:600;cursor:pointer}
 button:hover{opacity:.85}
 .meta{margin-top:20px;display:flex;flex-wrap:wrap;gap:6px 20px;color:var(--mut);font-size:12.5px}
+.banner{border:1px solid var(--fg);border-left-width:6px;background:var(--card);padding:12px 14px;margin:0 0 14px;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;font-size:14px}.banner.warn{border-left-color:#d4a017}.banner.alert{border-left-color:#c62828}.banner.info{border-left-color:var(--mut)}.banner a{color:var(--fg);font-weight:600;margin-left:auto}
 .meta span::before{content:"";display:inline-block;width:6px;height:6px;margin-right:8px;background:var(--mut)}
 </style></head><body><main>
 <h1>${NAME}</h1>
-<form action="/__go" method="post">
+<!--BANNER--><form action="/__go" method="post">
 <input name="q" placeholder="Adresse oder Suchbegriff" autofocus required autocomplete="off" spellcheck="false">
 <button>Öffnen</button>
 </form>
 <div class="meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
 </main></body></html>`;
+}
+// banner.json neben server.js: {"enabled":true,"type":"info|warn|alert","title":"","text":"","link":"","linkText":""} oder eine Liste davon
+function bannerHtml() {
+  try {
+    let j = JSON.parse(fs.readFileSync(require("path").join(__dirname, "banner.json"), "utf8"));
+    if (!Array.isArray(j)) j = [j];
+    return j.filter((b) => b && b.enabled !== false && (b.title || b.text)).slice(0, 5).map((b) => {
+      const t = ["warn", "alert"].includes(b.type) ? b.type : "info";
+      let a = "";
+      try { const u = new URL(b.link); if (/^https?:$/.test(u.protocol)) a = `<a href="${esc(proxify(u.href))}">${esc(b.linkText || "Mehr")}</a>`; } catch {}
+      return `<div class="banner ${t}">${b.title ? `<b>${esc(b.title)}</b>` : ""}${b.text ? `<span>${esc(b.text)}</span>` : ""}${a}</div>`;
+    }).join("");
+  } catch { return ""; }
 }
 const INDEX_RESUME = indexHtml(true);
 const INDEX_HUB = indexHtml(false);
@@ -827,7 +842,7 @@ const server = http.createServer(async (req, res) => {
       "cache-control": "no-store",
       "set-cookie": [cookieStr(req, "hhh_t", "", 0)],
     });
-    return res.end(INDEX_HUB);
+    return res.end(INDEX_HUB.replace("<!--BANNER-->", () => bannerHtml()));
   }
   if (reqUrl.pathname === "/__go") {
     try {
@@ -846,7 +861,7 @@ const server = http.createServer(async (req, res) => {
   if (!m) {
     if (reqUrl.pathname === "/") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      return res.end(INDEX_RESUME);
+      return res.end(INDEX_RESUME.replace("<!--BANNER-->", () => bannerHtml()));
     }
     return fallback(req, res, cookies);
   }
