@@ -21,7 +21,7 @@ const { Readable } = require("stream");
 const { promisify } = require("util");
 const gzip = promisify(zlib.gzip);
 
-const NAME = "Huss Huss Hub";
+const NAME = "Huss Huss Hub // Alpha";
 const PORT = process.env.PORT || 3000;
 const MAX_TEXT_BYTES = 25 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS = 12000;
