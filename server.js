@@ -575,7 +575,7 @@ function barMain(B) {
     ["keydown", "keyup", "keypress"].forEach(function (ev) {
       $("u").addEventListener(ev, function (e) {
         e.stopPropagation();
-        if (ev === "keydown" && e.key === "Enter") location.href = "/__go?q=" + encodeURIComponent($("u").value);
+        if (ev === "keydown" && e.key === "Enter") { var fm = document.createElement("form"); fm.method = "post"; fm.setAttribute("action", "/__go"); var iq = document.createElement("input"); iq.type = "hidden"; iq.name = "q"; iq.value = $("u").value; fm.appendChild(iq); document.documentElement.appendChild(fm); fm.submit(); }
       });
     });
     $("b").onclick = function () { history.back(); };
@@ -647,7 +647,7 @@ function rewriteHtml(html, base, topLevel) {
   html = rewriteCss(html, base);
 
   const j = JSON.stringify(base).replace(/</g, "\\u003c");
-  let inject = `<title data-hhh>${NAME}</title><link rel="icon" type="image/png" data-hhh href="${FAVICON}"><link rel="shortcut icon" type="image/png" data-hhh href="${FAVICON}">`;
+  let inject = (SPOOF && !NO_JS && topLevel ? `<script>try{var u=new URL(${j});history.replaceState(history.state,"",u.pathname+u.search+location.hash);}catch(e){}</script>` : "") + `<title data-hhh>${NAME}</title><link rel="icon" type="image/png" data-hhh href="${FAVICON}"><link rel="shortcut icon" type="image/png" data-hhh href="${FAVICON}">`;
   if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC});</script>`;
   if (topLevel && !NO_JS) inject += `<script>(${BAR_SRC})(${j});</script>`;
 
@@ -712,7 +712,7 @@ button:hover{opacity:.85}
 .meta span::before{content:"";display:inline-block;width:6px;height:6px;margin-right:8px;background:var(--mut)}
 </style></head><body><main>
 <h1>${NAME}</h1>
-<form action="/__go" method="get">
+<form action="/__go" method="post">
 <input name="q" placeholder="Adresse oder Suchbegriff" autofocus required autocomplete="off" spellcheck="false">
 <button>Öffnen</button>
 </form>
@@ -831,7 +831,9 @@ const server = http.createServer(async (req, res) => {
   }
   if (reqUrl.pathname === "/__go") {
     try {
-      const resolved = resolveQuery(reqUrl.searchParams.get("q"));
+      let qv = reqUrl.searchParams.get("q");
+      if (req.method === "POST") qv = new URLSearchParams((await readBody(req, 65536)).toString()).get("q");
+      const resolved = resolveQuery(qv);
       if (!resolved) throw new Error("Bitte eine Adresse oder einen Suchbegriff eingeben.");
       res.writeHead(302, { location: proxify(normalizeInput(resolved).href), "cache-control": "no-store" });
       return res.end();
