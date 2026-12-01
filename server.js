@@ -197,7 +197,7 @@ function cookieStr(req, name, value, maxAge) {
 const SESSIONS = new Map();
 function getSession(id) {
   let s = id && SESSIONS.get(id);
-  if (!s) s = { id: crypto.randomBytes(16).toString("hex"), jar: [], t: 0 };
+  if (!s) s = { id: crypto.randomBytes(16).toString("hex"), jar: [], t: 0, nav: new Map() };
   s.t = Date.now();
   SESSIONS.delete(s.id);
   SESSIONS.set(s.id, s);
@@ -960,12 +960,21 @@ button:hover{opacity:.85}
 .meta{margin-top:20px;display:flex;flex-wrap:wrap;gap:6px 20px;color:var(--mut);font-size:12.5px}
 .banner{border:1px solid var(--fg);border-left-width:6px;background:var(--card);padding:12px 14px;margin:0 0 14px;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;font-size:14px}.banner.warn{border-left-color:#d4a017}.banner.alert{border-left-color:#c62828}.banner.info{border-left-color:var(--mut)}.banner a{color:var(--fg);font-weight:600;margin-left:auto}
 .meta span::before{content:"";display:inline-block;width:6px;height:6px;margin-right:8px;background:var(--mut)}
+.hist{margin-top:14px;border:1px solid var(--line);background:var(--card)}
+.hist-h{display:flex;justify-content:space-between;padding:8px 14px;font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--mut);border-bottom:1px solid var(--line)}
+.hist-h a{color:var(--mut);text-decoration:none}.hist-h a:hover{color:var(--fg)}
+.hist .row{display:flex;justify-content:space-between;gap:12px;padding:10px 14px;color:var(--fg);text-decoration:none;font-size:14px}
+.hist .row+.row{border-top:1px solid var(--line)}
+.hist .row:hover{background:var(--bg)}
+.hist .row b{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hist .row span{flex:none;color:var(--mut);font-size:12.5px;white-space:nowrap}
 </style></head><body><main>
 <h1>${NAME}</h1>
 <!--BANNER--><form action="/__go" method="post">
 <input name="q" placeholder="Adresse oder Suchbegriff" autofocus required autocomplete="off" spellcheck="false">
 <button>Öffnen</button>
 </form>
+<!--HISTORY-->
 <div class="meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
 </main></body></html>`;
 }
@@ -996,6 +1005,50 @@ function sendError(res, code, msg) {
 h2{margin:0 0 8px;font-size:16px}p{margin:0 0 22px;color:var(--mut)}
 a{display:inline-block;padding:10px 20px;background:var(--btn);color:var(--btnfg);text-decoration:none;font-weight:600}
 </style></head><body><main><h1>${NAME}</h1><div class="box"><h2>Das hat nicht geklappt</h2><p>${esc(msg)}</p><a href="/__hub">Zur Startseite</a></div></main></body></html>`);
+}
+
+// ---------- Verlauf ("Zuletzt besucht") ----------
+// Liegt nur im eigenen Browser (HttpOnly-Cookie hhh_h, 30 Tage), nie auf dem Server und für Skripte der Zielseiten unsichtbar.
+const HIST_MAX = 8;
+function histRead(raw) {
+  try {
+    const a = JSON.parse(decodeURIComponent(raw || ""));
+    return Array.isArray(a) ? a.filter((e) => e && typeof e.u === "string").slice(0, HIST_MAX) : [];
+  } catch { return []; }
+}
+function histAdd(list, url, title) {
+  const u = url.length > 200 ? url.split(/[?#]/)[0] : url;
+  list = list.filter((e) => e.u !== u);
+  list.unshift({ u, t: String(title || "").slice(0, 50) });
+  list = list.slice(0, HIST_MAX);
+  while (list.length > 1 && encodeURIComponent(JSON.stringify(list)).length > 3600) list.pop();
+  return list;
+}
+function histHtml(raw) {
+  const items = histRead(raw).map((e) => {
+    try {
+      const x = new URL(e.u);
+      if (!/^https?:$/.test(x.protocol)) return "";
+      return `<a class="row" href="${esc(proxify(x.href))}"><b>${esc(e.t || x.host)}</b><span>${esc(x.host)}</span></a>`;
+    } catch { return ""; }
+  }).join("");
+  if (!items) return "";
+  return `<div class="hist"><div class="hist-h"><span>Zuletzt besucht</span><a href="/__clear">Löschen</a></div>${items}</div>`;
+}
+
+// Schleifenbremse: lädt sich dieselbe Seite mehrfach hintereinander neu (typisch bei Bot-Prüfungen), wird abgebrochen
+function loopPage(href) {
+  const retry = "/__go?retry=1&q=" + encodeURIComponent(href);
+  let host = "";
+  try { host = new URL(href).host; } catch {}
+  return `<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}"><style>${BASE_CSS}
+.box{border:1px solid var(--fg);background:var(--card);padding:26px}
+h2{margin:0 0 8px;font-size:16px}p{margin:0 0 22px;color:var(--mut)}
+.btns{display:flex;flex-wrap:wrap;gap:10px}
+a{display:inline-block;padding:10px 20px;background:var(--btn);color:var(--btnfg);text-decoration:none;font-weight:600}
+a.alt{background:transparent;color:var(--fg);border:1px solid var(--fg)}
+</style></head><body><main><h1>${NAME}</h1><div class="box"><h2>Die Seite lädt sich ständig neu</h2><p>${esc(host)} hat sich mehrfach hintereinander neu geladen. Meist ist das eine Bot-Prüfung der Seite, die der Proxy nicht bestehen kann. Der Proxy hat die Schleife gestoppt.</p><div class="btns"><a href="/__hub">Zur Startseite</a><a class="alt" href="${esc(retry)}">Trotzdem nochmal versuchen</a></div></div></main></body></html>`;
 }
 
 function validOrigin(o) {
@@ -1090,10 +1143,18 @@ const server = http.createServer(async (req, res) => {
       "cache-control": "no-store",
       "set-cookie": [cookieStr(req, "hhh_t", "", 0)],
     });
-    return res.end(INDEX_HUB.replace("<!--BANNER-->", () => bannerHtml()));
+    return res.end(INDEX_HUB.replace("<!--BANNER-->", () => bannerHtml()).replace("<!--HISTORY-->", () => histHtml(cookies.hhh_h)));
+  }
+  if (reqUrl.pathname === "/__clear") {
+    res.writeHead(302, { location: "/__hub", "cache-control": "no-store", "set-cookie": [cookieStr(req, "hhh_h", "", 0)] });
+    return res.end();
   }
   if (reqUrl.pathname === "/__go") {
     try {
+      if (reqUrl.searchParams.get("retry") === "1") {
+        const s = SESSIONS.get(cookies.hhh_sid);
+        if (s && s.nav) s.nav.clear();
+      }
       let qv = reqUrl.searchParams.get("q");
       if (req.method === "POST") qv = new URLSearchParams((await readBody(req, 65536)).toString()).get("q");
       const resolved = resolveQuery(qv);
@@ -1121,7 +1182,7 @@ const server = http.createServer(async (req, res) => {
   if (!m) {
     if (reqUrl.pathname === "/") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      return res.end(INDEX_RESUME.replace("<!--BANNER-->", () => bannerHtml()));
+      return res.end(INDEX_RESUME.replace("<!--BANNER-->", () => bannerHtml()).replace("<!--HISTORY-->", () => histHtml(cookies.hhh_h)));
     }
     return fallback(req, res, cookies);
   }
@@ -1162,6 +1223,18 @@ const server = http.createServer(async (req, res) => {
 
     const dest = req.headers["sec-fetch-dest"];
     const isNav = dest === "document" || (!dest && /text\/html/.test(req.headers.accept || ""));
+    if (isNav && !isWorker) {
+      const key = target.origin + target.pathname + target.search;
+      const now = Date.now();
+      const hits = (sess.nav.get(key) || []).filter((t) => now - t < 30000);
+      hits.push(now);
+      sess.nav.set(key, hits);
+      if (sess.nav.size > 50) sess.nav.delete(sess.nav.keys().next().value);
+      if (hits.length > 6) {
+        res.writeHead(200, withCookies({ "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }));
+        return res.end(loopPage(target.href));
+      }
+    }
     const headers = {
       "user-agent": UA,
       accept: req.headers.accept || "*/*",
@@ -1234,12 +1307,22 @@ const server = http.createServer(async (req, res) => {
       let payload;
       if (isHtml) {
         const topLevel = !["iframe", "frame", "embed", "object"].includes(dest);
-        payload = Buffer.from(rewriteHtml(decodeBuf(buf, type), target.href, topLevel, cookieHeader(sess, target, true)));
+        const text = decodeBuf(buf, type);
+        payload = Buffer.from(rewriteHtml(text, target.href, topLevel, cookieHeader(sess, target, true)));
         out["content-type"] = "text/html; charset=utf-8";
         out["cache-control"] = "no-store";
         delete out.etag;
         delete out["last-modified"];
-        if (topLevel && isNav) setCookies.push(cookieStr(req, "hhh_t", encodeURIComponent(target.origin), null));
+        if (topLevel && isNav) {
+          setCookies.push(cookieStr(req, "hhh_t", encodeURIComponent(target.origin), null));
+          if (req.method === "GET" && upstream.status < 400) {
+            const tm = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(text);
+            const title = tm ? decodeEntities(tm[1]).replace(/\s+/g, " ").trim() : "";
+            const h = new URL(target.href);
+            h.hash = "";
+            setCookies.push(cookieStr(req, "hhh_h", encodeURIComponent(JSON.stringify(histAdd(histRead(cookies.hhh_h), h.href, title))), 2592000));
+          }
+        }
       } else if (isCss) {
         payload = Buffer.from(rewriteCss(decodeBuf(buf, type), target.href));
         out["content-type"] = "text/css; charset=utf-8";
