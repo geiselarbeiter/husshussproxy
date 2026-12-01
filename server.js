@@ -276,7 +276,7 @@ function rewriteCss(css, base) {
 }
 
 // === Läuft im Browser der Zielseite (auch in iframes) ===
-function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
+function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0) {
   var ORIGIN = location.origin;
   var REAL = new URL(B);
   var isTop = window.top === window.self;
@@ -318,6 +318,22 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
     if ("getBattery" in navigator) Object.defineProperty(Navigator.prototype, "getBattery", { value: undefined, configurable: true });
     Object.defineProperty(Navigator.prototype, "language", { get: function () { return "en-US"; }, configurable: true });
     var LANGS = Object.freeze(["en-US", "en"]);
+    try {
+      if (UA0) {
+        var uaV = (/Chrome\/(\d+)/.exec(UA0) || [])[1] || "124";
+        var uaD = function (k, v) { Object.defineProperty(Navigator.prototype, k, { get: function () { return v; }, configurable: true }); };
+        uaD("userAgent", UA0);
+        uaD("appVersion", UA0.replace(/^Mozilla\//, ""));
+        uaD("platform", "Win32");
+        uaD("vendor", "Google Inc.");
+        var uaB = [{ brand: "Chromium", version: uaV }, { brand: "Google Chrome", version: uaV }, { brand: "Not-A.Brand", version: "99" }];
+        uaD("userAgentData", {
+          brands: uaB, mobile: false, platform: "Windows",
+          getHighEntropyValues: function () { return Promise.resolve({ brands: uaB, mobile: false, platform: "Windows", platformVersion: "10.0.0", architecture: "x86", bitness: "64", model: "", uaFullVersion: uaV + ".0.0.0" }); },
+          toJSON: function () { return { brands: uaB, mobile: false, platform: "Windows" }; },
+        });
+      }
+    } catch (e2) {}
     Object.defineProperty(Navigator.prototype, "languages", { get: function () { return LANGS; }, configurable: true });
   } catch (e) {}
 
@@ -661,6 +677,9 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
             if (x.origin !== REAL.origin && x.origin !== ORIGIN) return o.call(history, s, t);
             s2 = x.pathname + x.search + x.hash;
           }
+          if (PROXIED.test(s2)) {
+            try { var ux = new URL(unpx(s2)); if (ux.origin === REAL.origin) s2 = ux.pathname + ux.search + ux.hash; } catch (e3) {}
+          }
           return o.call(history, s, t, s2);
         }
         return o.call(history, s, t, px(u));
@@ -959,7 +978,7 @@ function rewriteHtml(html, base, topLevel, ck) {
   const j = JSON.stringify(base).replace(/</g, "\\u003c");
   const ckJ = JSON.stringify(ck || "").replace(/</g, "\\u003c");
   let inject = (SPOOF && !NO_JS && topLevel ? `<script>try{var u=new URL(${j});history.replaceState(history.state,"",u.pathname+u.search+location.hash);}catch(e){}</script>` : "") + `<title data-hhh>${NAME}</title><link rel="icon" type="image/png" data-hhh href="${FAVICON}"><link rel="shortcut icon" type="image/png" data-hhh href="${FAVICON}">`;
-  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC},${ckJ});</script>`;
+  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC},${ckJ},${JSON.stringify(UA)});</script>`;
   if (topLevel && !NO_JS) inject += `<script>(${BAR_SRC})(${j});</script>`;
 
   const headRe = /<head(?:\s[^>]*)?>/i;
