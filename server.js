@@ -1,5 +1,12 @@
-// Huss Huss Hub – Web-Proxy v5 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v6 · Node.js 18+, keine Abhängigkeiten.
 // Start: node server.js  →  http://localhost:3000
+//
+// Neu in v6:
+//   • Eigene Request-Header (z. B. x-csrf-token) und Antwort-Header werden jetzt durchgereicht (Roblox-Login & Co.)
+//   • document.cookie funktioniert (Cookies der Seite werden mit dem Proxy abgeglichen)
+//   • Web Worker laden Daten wieder über den Proxy (Spiele)
+//   • Formular-Aktionen werden umgeschrieben (action/formaction)
+//   • Konsolen-Button (</>) in der Leiste: öffnet eine Entwicklerkonsole (Eruda) inkl. Fehlern aus Iframes
 //
 // Umgebungsvariablen (alle optional):
 //   PORT=3000            Port
@@ -40,6 +47,12 @@ const log = (...a) => { if (LOG) console.log(...a); };
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const ACCEPT_LANG = "en-US,en;q=0.9";
+
+// Header, die NICHT zur Zielseite weitergereicht werden (Privatsphäre bzw. vom Proxy selbst gesetzt).
+// Alles andere (z. B. x-csrf-token, x-requested-with, authorization) geht durch.
+const DROP_REQ = /^(host|connection|keep-alive|content-length|transfer-encoding|upgrade|te|trailer|cookie|referer|origin|user-agent|accept-language|accept-encoding|upgrade-insecure-requests|if-.+|range|dnt|sec-.+|cf-.+|x-forwarded-.+|x-real-ip|x-original-.+|x-request-.+|x-client-ip|x-cluster-client-ip|x-envoy-.+|x-render-.+|rndr-.+|fastly-.+|true-client-ip|client-ip|forwarded|via|proxy-.+|expect|priority|purpose|x-hhh-.+)$/i;
+// Antwort-Header, die NICHT zum Browser durchgereicht werden (würden den Proxy aushebeln oder sind nutzlos)
+const DROP_RES = /^(set-cookie2?|content-security-policy(-report-only)?|x-frame-options|strict-transport-security|content-encoding|content-length|transfer-encoding|connection|keep-alive|location|access-control-.+|cross-origin-.+|permissions-policy|feature-policy|document-policy|report-to|reporting-endpoints|nel|alt-svc|clear-site-data|origin-agent-cluster|x-content-type-options|referrer-policy|server|via|vary|date|age|expect-ct|link|refresh|accept-ch|critical-ch|www-authenticate|proxy-.+|upgrade|trailer|content-md5|digest|x-powered-by|x-xss-protection)$/i;
 
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -198,12 +211,13 @@ setInterval(() => {
 }, 60000).unref();
 
 const hostMatch = (host, c) => (c.hostOnly ? host === c.domain : host === c.domain || host.endsWith("." + c.domain));
-function storeCookies(sess, host, list) {
+// fromJs: Cookie kam von document.cookie der Seite (darf keine HttpOnly-Cookies überschreiben, kann selbst nie HttpOnly sein)
+function storeCookies(sess, host, list, fromJs) {
   for (const sc of list) {
     const [nv, ...attrs] = sc.split(";");
     const i = nv.indexOf("=");
     if (i <= 0) continue;
-    const c = { name: nv.slice(0, i).trim(), value: nv.slice(i + 1).trim(), domain: host.toLowerCase(), hostOnly: true, path: "/", expires: null, secure: false };
+    const c = { name: nv.slice(0, i).trim(), value: nv.slice(i + 1).trim(), domain: host.toLowerCase(), hostOnly: true, path: "/", expires: null, secure: false, httpOnly: false };
     for (const a of attrs) {
       const [k, ...v] = a.trim().split("=");
       const key = k.toLowerCase();
@@ -213,18 +227,21 @@ function storeCookies(sess, host, list) {
       else if (key === "max-age") { const n = parseInt(val, 10); if (!isNaN(n)) c.expires = Date.now() + n * 1000; }
       else if (key === "expires" && c.expires === null) { const d = Date.parse(val); if (!isNaN(d)) c.expires = d; }
       else if (key === "secure") c.secure = true;
+      else if (key === "httponly" && !fromJs) c.httpOnly = true;
     }
     if (!c.hostOnly && !(host === c.domain || host.endsWith("." + c.domain))) continue;
+    if (fromJs && sess.jar.some((x) => x.httpOnly && x.name === c.name && x.domain === c.domain && x.path === c.path)) continue;
     sess.jar = sess.jar.filter((x) => !(x.name === c.name && x.domain === c.domain && x.path === c.path));
     if (c.expires !== null && c.expires <= Date.now()) continue;
     sess.jar.push(c);
   }
   if (sess.jar.length > 200) sess.jar.splice(0, sess.jar.length - 200);
 }
-function cookieHeader(sess, url) {
+// jsOnly: nur Cookies, die auch document.cookie sehen dürfte (ohne HttpOnly)
+function cookieHeader(sess, url, jsOnly) {
   const now = Date.now();
   return sess.jar
-    .filter((c) => (c.expires === null || c.expires > now) && hostMatch(url.hostname, c) && url.pathname.startsWith(c.path) && (!c.secure || url.protocol === "https:"))
+    .filter((c) => (c.expires === null || c.expires > now) && hostMatch(url.hostname, c) && url.pathname.startsWith(c.path) && (!c.secure || url.protocol === "https:") && !(jsOnly && c.httpOnly))
     .map((c) => `${c.name}=${c.value}`)
     .join("; ");
 }
@@ -259,12 +276,13 @@ function rewriteCss(css, base) {
 }
 
 // === Läuft im Browser der Zielseite (auch in iframes) ===
-function shimMain(B, SPOOF, NAME, WEBRTC) {
+function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
   var ORIGIN = location.origin;
   var REAL = new URL(B);
   var isTop = window.top === window.self;
   var spoof = SPOOF && isTop;
   var PROXIED = /^\/p\/https?\/[^\/?#]+/;
+  var RAWFETCH = window.fetch ? window.fetch.bind(window) : null; // unverändertes fetch (für /__cookie)
   window.__hhhOrigin = REAL.origin;
   window.__hhhURL = B;
 
@@ -334,20 +352,130 @@ function shimMain(B, SPOOF, NAME, WEBRTC) {
       return px(u) + (d || "") + (s ? ", " : "");
     });
   }
+  // Für Fehlermeldungen: Proxy-Adresse zurück in die echte Adresse übersetzen
+  function real(u) {
+    try {
+      u = String(u);
+      if (/^https?:\/\//i.test(u)) {
+        var x = new URL(u);
+        if (x.origin === ORIGIN) u = x.pathname + x.search;
+      }
+      return unpx(u) || u;
+    } catch (e) { return String(u); }
+  }
 
+  // --- Fehlerprotokoll (für den Konsolen-Button): sammelt Fehler aus allen Frames im obersten Fenster ---
+  var T = null;
+  try { T = window.top; void T.document; } catch (e) { T = null; }
+  // dup=true: Meldung stammt aus console/error-Ereignis, die Eruda im obersten Fenster ohnehin selbst anzeigt
+  function rep(level, args, dup) {
+    try {
+      if (!T) return;
+      if (dup && isTop && T.__hhhLive) return;
+      var e = { t: Date.now(), l: level, f: isTop ? "" : REAL.host, a: [] };
+      for (var i = 0; i < args.length; i++) {
+        var v = args[i];
+        try { e.a.push(v instanceof Error ? (v.stack || v.message) : (v && typeof v === "object" ? JSON.stringify(v) : String(v))); }
+        catch (x) { try { e.a.push(String(v)); } catch (y) { e.a.push("[?]"); } }
+      }
+      var b = T.__hhhBuf || (T.__hhhBuf = []);
+      b.push(e);
+      if (b.length > 400) b.shift();
+      if (T.__hhhLive) T.__hhhLive(e);
+    } catch (x) {}
+  }
+  ["error", "warn"].forEach(function (m) {
+    var o = console[m];
+    if (!o) return;
+    console[m] = function () {
+      try { rep(m, arguments, true); } catch (e) {}
+      return o.apply(this, arguments);
+    };
+  });
+  window.addEventListener("error", function (e) {
+    try {
+      var t = e.target;
+      if (t && t !== window && t.tagName) rep("error", ["Laden fehlgeschlagen: <" + t.tagName.toLowerCase() + "> " + real(t.src || t.href || "")], true);
+      else rep("error", [(e.message || "Fehler") + (e.filename ? " (" + real(e.filename) + ":" + e.lineno + ")" : "")], true);
+    } catch (x) {}
+  }, true);
+  window.addEventListener("unhandledrejection", function (e) {
+    try { rep("error", ["Unbehandelte Promise-Ablehnung:", e.reason], true); } catch (x) {}
+  });
+
+  // --- document.cookie: Cookies der Seite mit dem Proxy abgleichen ---
+  var CK = {};
+  String(CK0 || "").split(/;\s*/).forEach(function (p) {
+    var i = p.indexOf("=");
+    if (i > 0) CK[p.slice(0, i)] = p.slice(i + 1);
+  });
+  try {
+    if (Object.getOwnPropertyDescriptor(Document.prototype, "cookie")) {
+      Object.defineProperty(Document.prototype, "cookie", {
+        configurable: true,
+        get: function () { var o = []; for (var k in CK) o.push(k + "=" + CK[k]); return o.join("; "); },
+        set: function (v) {
+          try {
+            v = String(v);
+            var nv = v.split(";")[0], i = nv.indexOf("=");
+            var name = i > 0 ? nv.slice(0, i).trim() : "", val = i > 0 ? nv.slice(i + 1).trim() : nv.trim();
+            var ma = /max-age\s*=\s*(-?\d+)/i.exec(v), ex = /expires\s*=\s*([^;]+)/i.exec(v);
+            var gone = (ma && parseInt(ma[1], 10) <= 0) || (!ma && ex && Date.parse(ex[1]) <= Date.now());
+            if (gone) delete CK[name]; else CK[name] = val;
+            if (RAWFETCH) {
+              RAWFETCH("/__cookie", { method: "POST", body: JSON.stringify({ u: B, c: v }), keepalive: true, credentials: "same-origin", headers: { "content-type": "text/plain" } }).catch(function () {});
+            }
+          } catch (e) {}
+        },
+      });
+    }
+  } catch (e) {}
+
+  // --- Netzwerk ---
   if (window.fetch) {
     var of = window.fetch;
     window.fetch = function (i, o) {
+      var self = this, shown = "", go = null;
       try {
-        if (typeof i === "string" || i instanceof URL) i = px(i);
-        else if (i && i.url) i = new Request(px(i.url), i);
+        if (typeof i === "string" || i instanceof URL) { shown = real(i); i = px(i); }
+        else if (i && i.url) {
+          shown = real(i.url);
+          var nu = px(i.url), rq = i;
+          if (rq.method === "GET" || rq.method === "HEAD") i = new Request(nu, rq);
+          else {
+            go = rq.clone().arrayBuffer().then(function (b) {
+              return of.call(self, new Request(nu, { method: rq.method, headers: rq.headers, body: b.byteLength ? b : undefined, credentials: rq.credentials, cache: rq.cache, redirect: rq.redirect, signal: rq.signal }), o);
+            });
+          }
+        }
       } catch (e) {}
-      return of.call(this, i, o);
+      var p = go || of.call(self, i, o);
+      return p.then(function (r) {
+        try {
+          if (r.headers.get("x-hhh-blocked")) rep("warn", ["Vom Proxy blockiert (Werbung/Tracker): " + shown]);
+          else if (r.status >= 400) rep("warn", ["HTTP " + r.status + ": " + shown]);
+        } catch (e) {}
+        return r;
+      }, function (err) {
+        rep("error", ["fetch fehlgeschlagen: " + shown + " – " + err]);
+        throw err;
+      });
     };
   }
   var xo = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (m, u) {
+    var shown = "";
+    try { shown = real(u); } catch (e) {}
     arguments[1] = px(u);
+    try {
+      this.addEventListener("loadend", function () {
+        try {
+          if (this.status === 0) rep("error", ["XHR fehlgeschlagen: " + m + " " + shown]);
+          else if (this.getResponseHeader("x-hhh-blocked")) rep("warn", ["Vom Proxy blockiert (Werbung/Tracker): " + shown]);
+          else if (this.status >= 400) rep("warn", ["HTTP " + this.status + ": " + shown]);
+        } catch (e) {}
+      });
+    } catch (e) {}
     return xo.apply(this, arguments);
   };
   if (navigator.sendBeacon) {
@@ -359,10 +487,24 @@ function shimMain(B, SPOOF, NAME, WEBRTC) {
     arguments[0] = px(u);
     return wo.apply(window, arguments);
   };
+  // Worker-Skripte werden mit ?__hhhw=1 markiert; der Server setzt dann einen kleinen Proxy-Vorspann davor,
+  // damit auch fetch/XHR/importScripts/WebSocket innerhalb des Workers durch den Proxy laufen.
+  function wpx(u) {
+    var p = px(u);
+    if (typeof p !== "string" || !PROXIED.test(p)) return p;
+    var h = p.indexOf("#"), hash = "";
+    if (h >= 0) { hash = p.slice(h); p = p.slice(0, h); }
+    return p + (p.indexOf("?") < 0 ? "?" : "&") + "__hhhw=1" + hash;
+  }
   if (window.Worker) {
     var OW = window.Worker;
-    window.Worker = function (u, o) { return new OW(px(u), o); };
+    window.Worker = function (u, o) { return new OW(wpx(u), o); };
     window.Worker.prototype = OW.prototype;
+  }
+  if (window.SharedWorker) {
+    var OSW = window.SharedWorker;
+    window.SharedWorker = function (u, o) { return new OSW(wpx(u), o); };
+    window.SharedWorker.prototype = OSW.prototype;
   }
   if (window.EventSource) {
     var OE = window.EventSource;
@@ -425,7 +567,7 @@ function shimMain(B, SPOOF, NAME, WEBRTC) {
   } catch (e) {}
 
   var osa = Element.prototype.setAttribute;
-  var URL_ATTRS = { src: 1, href: 1, poster: 1, "data-src": 1, "data-original": 1, "data-lazy-src": 1 };
+  var URL_ATTRS = { src: 1, href: 1, poster: 1, action: 1, formaction: 1, "data-src": 1, "data-original": 1, "data-lazy-src": 1 };
   Element.prototype.setAttribute = function (n, v) {
     var l = String(n).toLowerCase();
     if (URL_ATTRS[l]) v = px(v);
@@ -506,13 +648,13 @@ function shimMain(B, SPOOF, NAME, WEBRTC) {
       var f = e.target;
       if (e.defaultPrevented || !f || f.tagName !== "FORM") return;
       var act = f.getAttribute("action") || "";
-      var real = unpx(act) || new URL(act || base(), base()).href;
+      var real2 = unpx(act) || new URL(act || base(), base()).href;
       if ((f.method || "get").toLowerCase() === "post") {
-        osa.call(f, "action", px(real));
+        osa.call(f, "action", px(real2));
         return;
       }
       e.preventDefault();
-      var u = new URL(real);
+      var u = new URL(real2);
       u.search = new URLSearchParams(new FormData(f)).toString();
       location.href = px(u.href);
     } catch (err) {}
@@ -538,6 +680,76 @@ function shimMain(B, SPOOF, NAME, WEBRTC) {
 }
 const SHIM_SRC = shimMain.toString();
 
+// === Läuft IM Web Worker (wird vor das Worker-Skript gesetzt, B = echte Adresse des Worker-Skripts) ===
+function workerMain(B) {
+  var O = self.location.origin;
+  var P = /^\/p\/https?\/[^\/?#]+/;
+  function px(u) {
+    try {
+      u = String(u).trim();
+      if (!u || /^(data:|blob:|about:|javascript:)/i.test(u)) return u;
+      if (P.test(u)) return u;
+      if (/^https?:\/\//i.test(u)) {
+        var x = new URL(u);
+        if (x.origin === O) {
+          if (P.test(x.pathname)) return x.pathname + x.search + x.hash;
+          u = x.pathname + x.search + x.hash;
+        }
+      }
+      var a = new URL(u, B);
+      if (!/^https?:$/.test(a.protocol)) return u;
+      return "/p/" + a.protocol.slice(0, -1) + "/" + a.host + a.pathname + a.search + a.hash;
+    } catch (e) {
+      return u;
+    }
+  }
+  if (self.fetch) {
+    var of = self.fetch;
+    self.fetch = function (i, o) {
+      try {
+        if (typeof i === "string" || i instanceof URL) i = px(i);
+        else if (i && i.url) {
+          var rq = i, nu = px(rq.url);
+          if (rq.method === "GET" || rq.method === "HEAD") i = new Request(nu, rq);
+          else {
+            return rq.clone().arrayBuffer().then(function (b) {
+              return of.call(self, new Request(nu, { method: rq.method, headers: rq.headers, body: b.byteLength ? b : undefined, credentials: rq.credentials }), o);
+            });
+          }
+        }
+      } catch (e) {}
+      return of.call(self, i, o);
+    };
+  }
+  if (self.XMLHttpRequest) {
+    var xo = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (m, u) {
+      arguments[1] = px(u);
+      return xo.apply(this, arguments);
+    };
+  }
+  if (typeof self.importScripts === "function") {
+    var oi = self.importScripts;
+    self.importScripts = function () {
+      return oi.apply(self, [].map.call(arguments, px));
+    };
+  }
+  if (self.WebSocket) {
+    var OWS = self.WebSocket;
+    var PWS = function (u, p) {
+      var a;
+      try { a = new URL(u, B); } catch (e) { return p === undefined ? new OWS(u) : new OWS(u, p); }
+      var pu = (self.location.protocol === "https:" ? "wss:" : "ws:") + "//" + self.location.host + "/__ws?url=" + encodeURIComponent(a.href);
+      return p === undefined ? new OWS(pu) : new OWS(pu, p);
+    };
+    PWS.prototype = OWS.prototype;
+    ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (k) { PWS[k] = OWS[k]; });
+    self.WebSocket = PWS;
+  }
+}
+const WORKER_SRC = workerMain.toString();
+const workerPrelude = (realUrl) => `(${WORKER_SRC})(${JSON.stringify(realUrl).replace(/</g, "\\u003c")});\n`;
+
 // === Schlichte Leiste (nur im obersten Fenster) ===
 function barMain(B) {
   if (window.top !== window.self) return;
@@ -547,6 +759,7 @@ function barMain(B) {
     "color:#e6e6e6;max-width:calc(100vw - 16px);box-shadow:0 2px 10px rgba(0,0,0,.35)}" +
     "button{all:unset;cursor:pointer;width:34px;height:34px;display:grid;place-items:center;font-size:14px;color:#cfcfcf;flex:none}" +
     "button:hover{background:#333;color:#fff}" +
+    "#dv{font-size:11px;font-weight:700;letter-spacing:-.04em}" +
     ".sep{width:1px;background:#4a4a4a;flex:none}" +
     ".brand{font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;padding:0 12px;display:flex;align-items:center;" +
     "cursor:pointer;white-space:nowrap;color:#bdbdbd}" +
@@ -561,8 +774,38 @@ function barMain(B) {
     '<button id="b" title="Zurück">←</button><button id="f" title="Vor">→</button><button id="r" title="Neu laden">↻</button>' +
     '<span class="sep"></span><span class="brand" id="h" title="Startseite">Huss Huss Hub</span><span class="sep"></span>' +
     '<input id="u" spellcheck="false" autocomplete="off" placeholder="Suche oder Adresse">' +
-    '<span class="sep"></span><button id="fs" title="Vollbild">⛶</button><button id="x" title="Ausblenden">–</button></div>' +
+    '<span class="sep"></span><button id="dv" title="Entwicklerkonsole (F12)">&lt;/&gt;</button><button id="fs" title="Vollbild">⛶</button><button id="x" title="Ausblenden">–</button></div>' +
     '<button class="mini hide" id="m" title="Leiste einblenden">⋯</button>';
+
+  // Entwicklerkonsole: Eruda (kleine F12-Alternative für Handy/Tablet), wird erst beim ersten Klick geladen
+  var dvOpen = false, dvLoading = false, dvReady = false;
+  function LIVE(e) {
+    try { console[e.l === "error" ? "error" : "warn"]((e.f ? "[" + e.f + "] " : "") + e.a.join(" ")); } catch (x) {}
+  }
+  function dvToggle() {
+    if (dvLoading) return;
+    if (dvReady && window.eruda) {
+      if (dvOpen) { window.eruda.hide(); dvOpen = false; } else { window.eruda.show(); dvOpen = true; }
+      return;
+    }
+    dvLoading = true;
+    var s = document.createElement("script");
+    s.src = "/p/https/cdn.jsdelivr.net/npm/eruda@3";
+    s.onload = function () {
+      try {
+        window.eruda.init({ defaults: { displaySize: 55, transparency: 0.95, theme: "Dark" } });
+        try { window.eruda._entryBtn.hide(); window.eruda._entryBtn.show = function () {}; } catch (e) {}
+        window.__hhhLive = LIVE;
+        (window.__hhhBuf || []).slice().forEach(LIVE);
+        window.eruda.show();
+        dvReady = true;
+        dvOpen = true;
+      } catch (e) { alert("Konsole konnte nicht gestartet werden: " + e); }
+      dvLoading = false;
+    };
+    s.onerror = function () { dvLoading = false; alert("Konsole konnte nicht geladen werden."); };
+    (document.head || document.documentElement).appendChild(s);
+  }
 
   function mk() {
     if (document.getElementById("hhh-bar")) return;
@@ -583,6 +826,7 @@ function barMain(B) {
     $("f").onclick = function () { history.forward(); };
     $("r").onclick = function () { location.reload(); };
     $("h").onclick = function () { location.href = "/__hub"; };
+    $("dv").onclick = dvToggle;
     $("fs").onclick = function () {
       var d = document;
       if (d.fullscreenElement) d.exitFullscreen();
@@ -604,7 +848,10 @@ function barMain(B) {
 }
 const BAR_SRC = barMain.toString();
 
-function rewriteHtml(html, base, topLevel) {
+// Platzhalter für Skript-Inhalte (private Unicode-Zeichen, kommen in echtem HTML praktisch nie vor)
+const PH_O = "\uE000", PH_C = "\uE001";
+
+function rewriteHtml(html, base, topLevel, ck) {
   if (NO_JS) {
     html = html
       .replace(/<script(?:\s[^>]*)?>[\s\S]*?<\/script\s*>/gi, "")
@@ -615,7 +862,7 @@ function rewriteHtml(html, base, topLevel) {
   const bodies = [];
   html = html.replace(/(<script(?:\s[^>]*)?>)([\s\S]*?)(<\/script\s*>)/gi, (m, o, b, c) => {
     bodies.push(b);
-    return o + "" + (bodies.length - 1) + "" + c;
+    return o + PH_O + (bodies.length - 1) + PH_C + c;
   });
 
   html = html
@@ -627,7 +874,7 @@ function rewriteHtml(html, base, topLevel) {
     .replace(/<link\b[^>]*\brel\s*=\s*["']?[^"'>]*(?:icon|manifest)[^>]*>/gi, "")
     .replace(/\s(?:integrity|nonce)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
 
-  const ATTR = "href|src|poster|data-src|data-original|data-lazy-src|data-lazy|data-url|data-image";
+  const ATTR = "href|src|poster|action|formaction|data-src|data-original|data-lazy-src|data-lazy|data-url|data-image";
   html = html.replace(
     new RegExp(`(\\s(?:${ATTR})\\s*=\\s*)(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "gi"),
     (m, pre, d, s, n) => {
@@ -648,8 +895,9 @@ function rewriteHtml(html, base, topLevel) {
   html = rewriteCss(html, base);
 
   const j = JSON.stringify(base).replace(/</g, "\\u003c");
+  const ckJ = JSON.stringify(ck || "").replace(/</g, "\\u003c");
   let inject = (SPOOF && !NO_JS && topLevel ? `<script>try{var u=new URL(${j});history.replaceState(history.state,"",u.pathname+u.search+location.hash);}catch(e){}</script>` : "") + `<title data-hhh>${NAME}</title><link rel="icon" type="image/png" data-hhh href="${FAVICON}"><link rel="shortcut icon" type="image/png" data-hhh href="${FAVICON}">`;
-  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC});</script>`;
+  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC},${ckJ});</script>`;
   if (topLevel && !NO_JS) inject += `<script>(${BAR_SRC})(${j});</script>`;
 
   const headRe = /<head(?:\s[^>]*)?>/i;
@@ -667,7 +915,7 @@ function rewriteHtml(html, base, topLevel) {
     html = bodyRe.test(html) ? html.replace(bodyRe, (m) => m + pill) : html + pill;
   }
 
-  return html.replace(/(\d+)/g, (m, i) => bodies[i]);
+  return html.replace(new RegExp(`${PH_O}(\\d+)${PH_C}`, "g"), (m, i) => bodies[i]);
 }
 
 function decodeBuf(buf, type) {
@@ -856,6 +1104,18 @@ const server = http.createServer(async (req, res) => {
       return sendError(res, 400, e.message);
     }
   }
+  // document.cookie = "..." einer Seite → in den Cookie-Speicher des Proxys übernehmen
+  if (reqUrl.pathname === "/__cookie" && req.method === "POST") {
+    try {
+      const j = JSON.parse((await readBody(req, 8192)).toString());
+      const t = new URL(j.u);
+      if (/^https?:$/.test(t.protocol) && typeof j.c === "string" && j.c.length < 4096) {
+        storeCookies(getSession(cookies.hhh_sid), t.hostname, [j.c], true);
+      }
+    } catch {}
+    res.writeHead(204, { "cache-control": "no-store" });
+    return res.end();
+  }
 
   const m = PROXY_PATH_RE.exec(req.url);
   if (!m) {
@@ -888,6 +1148,10 @@ const server = http.createServer(async (req, res) => {
   try {
     target = new URL(`${m[1]}://${m[2]}${m[3]}${m[4] || ""}`);
 
+    // Worker-Skripte sind vom Seiten-Shim mit ?__hhhw=1 markiert (Marker wird entfernt)
+    const isWorker = target.searchParams.get("__hhhw") === "1";
+    if (isWorker) target.searchParams.delete("__hhhw");
+
     // Werbe-/Tracking-Server: sofort blockieren (schneller, privater)
     if (isTracker(target.hostname)) {
       res.writeHead(403, withCookies({ "x-hhh-blocked": "tracker", "content-length": "0" }));
@@ -910,6 +1174,12 @@ const server = http.createServer(async (req, res) => {
     if (req.headers.range) headers.range = req.headers.range;
     if (req.headers.origin || !["GET", "HEAD"].includes(req.method)) {
       headers.origin = new URL(headers.referer).origin;
+    }
+    // Eigene Header der Seite (x-csrf-token, x-requested-with, ...) durchreichen – ohne identifizierende Header
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (k in headers || DROP_REQ.test(k)) continue;
+      if (k === "authorization" && PASSWORD) continue; // gehört dann dem Proxy-Login, nicht der Zielseite
+      headers[k] = v;
     }
     const ch = cookieHeader(sess, target);
     if (ch) headers.cookie = ch;
@@ -938,6 +1208,7 @@ const server = http.createServer(async (req, res) => {
     const type = upstream.headers.get("content-type") || "application/octet-stream";
     const isHtml = /text\/html|application\/xhtml/i.test(type);
     const isCss = /text\/css/i.test(type);
+    const isWorkerJs = isWorker && /javascript|ecmascript/i.test(type);
 
     const srv = (upstream.headers.get("server") || "").toLowerCase();
     if (isHtml && [403, 429, 503].includes(upstream.status) && (upstream.headers.get("cf-mitigated") || srv.includes("cloudflare"))) {
@@ -951,23 +1222,33 @@ const server = http.createServer(async (req, res) => {
     for (const h of ["content-range", "accept-ranges", "content-disposition", "cache-control", "last-modified", "etag"]) {
       if (upstream.headers.get(h)) out[h] = upstream.headers.get(h);
     }
+    // Alle übrigen Antwort-Header (z. B. x-csrf-token) durchreichen, außer den sicherheitsrelevanten
+    upstream.headers.forEach((v, k) => {
+      if (!(k in out) && !DROP_RES.test(k)) out[k] = v;
+    });
     if (NO_JS) out["content-security-policy"] = "script-src 'none'; object-src 'none'";
 
-    if (isHtml || isCss) {
+    if (isHtml || isCss || isWorkerJs) {
       const buf = Buffer.from(await timeoutAfter(TEXT_BODY_TIMEOUT_MS, upstream.arrayBuffer()));
       if (buf.length > MAX_TEXT_BYTES) throw new Error("Seite zu groß.");
       let payload;
       if (isHtml) {
         const topLevel = !["iframe", "frame", "embed", "object"].includes(dest);
-        payload = Buffer.from(rewriteHtml(decodeBuf(buf, type), target.href, topLevel));
+        payload = Buffer.from(rewriteHtml(decodeBuf(buf, type), target.href, topLevel, cookieHeader(sess, target, true)));
         out["content-type"] = "text/html; charset=utf-8";
         out["cache-control"] = "no-store";
         delete out.etag;
         delete out["last-modified"];
         if (topLevel && isNav) setCookies.push(cookieStr(req, "hhh_t", encodeURIComponent(target.origin), null));
-      } else {
+      } else if (isCss) {
         payload = Buffer.from(rewriteCss(decodeBuf(buf, type), target.href));
         out["content-type"] = "text/css; charset=utf-8";
+      } else {
+        payload = Buffer.from(workerPrelude(target.href) + decodeBuf(buf, type));
+        out["content-type"] = "application/javascript; charset=utf-8";
+        out["cache-control"] = "no-store";
+        delete out.etag;
+        delete out["last-modified"];
       }
       return await sendBuf(req, res, upstream.status, withCookies(out), payload);
     }
