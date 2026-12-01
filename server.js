@@ -1,4 +1,4 @@
-// Huss Huss Hub – Web-Proxy v6 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v7 · Node.js 18+, keine Abhängigkeiten.
 // Start: node server.js  →  http://localhost:3000
 //
 // Neu in v6:
@@ -235,7 +235,7 @@ function storeCookies(sess, host, list, fromJs) {
     if (c.expires !== null && c.expires <= Date.now()) continue;
     sess.jar.push(c);
   }
-  if (sess.jar.length > 200) sess.jar.splice(0, sess.jar.length - 200);
+  if (sess.jar.length > 1000) sess.jar.splice(0, sess.jar.length - 1000);
 }
 // jsOnly: nur Cookies, die auch document.cookie sehen dürfte (ohne HttpOnly)
 function cookieHeader(sess, url, jsOnly) {
@@ -404,7 +404,22 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
   });
 
   // --- document.cookie: Cookies der Seite mit dem Proxy abgleichen ---
-  var CK = {};
+  var CK = {}, ckT = Date.now(), XOPEN = XMLHttpRequest.prototype.open;
+  function ckParse(s) {
+    var o = {};
+    String(s || "").split(/;\s*/).forEach(function (p) { var i = p.indexOf("="); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); });
+    return o;
+  }
+  function ckSync() {
+    if (Date.now() - ckT < 400) return;
+    ckT = Date.now();
+    try {
+      var x = new XMLHttpRequest();
+      XOPEN.call(x, "GET", "/__cookie?u=" + encodeURIComponent(base()), false);
+      x.send();
+      if (x.status === 200) CK = ckParse(x.responseText);
+    } catch (e) {}
+  }
   String(CK0 || "").split(/;\s*/).forEach(function (p) {
     var i = p.indexOf("=");
     if (i > 0) CK[p.slice(0, i)] = p.slice(i + 1);
@@ -413,7 +428,7 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
     if (Object.getOwnPropertyDescriptor(Document.prototype, "cookie")) {
       Object.defineProperty(Document.prototype, "cookie", {
         configurable: true,
-        get: function () { var o = []; for (var k in CK) o.push(k + "=" + CK[k]); return o.join("; "); },
+        get: function () { ckSync(); var o = []; for (var k in CK) o.push(k + "=" + CK[k]); return o.join("; "); },
         set: function (v) {
           try {
             v = String(v);
@@ -422,6 +437,7 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
             var ma = /max-age\s*=\s*(-?\d+)/i.exec(v), ex = /expires\s*=\s*([^;]+)/i.exec(v);
             var gone = (ma && parseInt(ma[1], 10) <= 0) || (!ma && ex && Date.parse(ex[1]) <= Date.now());
             if (gone) delete CK[name]; else CK[name] = val;
+            ckT = Date.now();
             if (RAWFETCH) {
               RAWFETCH("/__cookie", { method: "POST", body: JSON.stringify({ u: B, c: v }), keepalive: true, credentials: "same-origin", headers: { "content-type": "text/plain" } }).catch(function () {});
             }
@@ -429,6 +445,42 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0) {
         },
       });
     }
+  } catch (e) {}
+
+  // --- Speicher: localStorage/sessionStorage pro Zielseite getrennt (sonst überschreiben sich Logins verschiedener Seiten) ---
+  try {
+    var NSP = "\u0001" + REAL.origin + "\u0001";
+    var nsMake = function (st) {
+      var keys = function () {
+        var o = [];
+        for (var i = 0; i < st.length; i++) { var k = st.key(i); if (k && k.indexOf(NSP) === 0) o.push(k.slice(NSP.length)); }
+        return o;
+      };
+      var api = {
+        getItem: function (k) { return st.getItem(NSP + k); },
+        setItem: function (k, v) { st.setItem(NSP + k, v); },
+        removeItem: function (k) { st.removeItem(NSP + k); },
+        clear: function () { keys().forEach(function (k) { st.removeItem(NSP + k); }); },
+        key: function (i) { var a = keys(); return a[i] === undefined ? null : a[i]; },
+      };
+      return new Proxy(api, {
+        get: function (t, p) {
+          if (p === "length") return keys().length;
+          if (p in t) return t[p];
+          if (typeof p === "string") { var v = st.getItem(NSP + p); return v === null ? undefined : v; }
+        },
+        set: function (t, p, v) { st.setItem(NSP + String(p), String(v)); return true; },
+        deleteProperty: function (t, p) { st.removeItem(NSP + String(p)); return true; },
+        has: function (t, p) { return p in t || (typeof p === "string" && st.getItem(NSP + p) !== null); },
+        ownKeys: function () { return keys(); },
+        getOwnPropertyDescriptor: function (t, p) {
+          if (typeof p === "string" && st.getItem(NSP + p) !== null) return { value: st.getItem(NSP + p), writable: true, enumerable: true, configurable: true };
+        },
+      });
+    };
+    var nLS = nsMake(window.localStorage), nSS = nsMake(window.sessionStorage);
+    Object.defineProperty(window, "localStorage", { get: function () { return nLS; }, configurable: true });
+    Object.defineProperty(window, "sessionStorage", { get: function () { return nSS; }, configurable: true });
   } catch (e) {}
 
   // --- Netzwerk ---
@@ -815,16 +867,26 @@ function barMain(B) {
     var root = host.attachShadow({ mode: "open" });
     root.innerHTML = "<style>" + CSS + "</style>" + HTML;
     var $ = function (id) { return root.getElementById(id); };
+    function realNow() {
+      var m = /^\/p\/(https?)\/([^\/?#]+)(.*)$/.exec(location.pathname + location.search);
+      if (m) return m[1] + "://" + m[2] + m[3] + location.hash;
+      return (window.__hhhOrigin || new URL(B).origin) + location.pathname + location.search + location.hash;
+    }
+    function cur() {
+      var m = /^(https?):\/\/([^\/?#]+)(.*)$/.exec(realNow());
+      return m ? "/p/" + m[1] + "/" + m[2] + m[3] : "/__hub";
+    }
     $("u").value = B;
+    $("u").addEventListener("focus", function () { try { $("u").value = realNow(); } catch (e) {} });
     ["keydown", "keyup", "keypress"].forEach(function (ev) {
       $("u").addEventListener(ev, function (e) {
         e.stopPropagation();
-        if (ev === "keydown" && e.key === "Enter") { var fm = document.createElement("form"); fm.method = "post"; fm.setAttribute("action", "/__go"); var iq = document.createElement("input"); iq.type = "hidden"; iq.name = "q"; iq.value = $("u").value; fm.appendChild(iq); document.documentElement.appendChild(fm); fm.submit(); }
+        if (ev === "keydown" && e.key === "Enter") { location.href = "/__go?q=" + encodeURIComponent($("u").value); return; var fm = document.createElement("form"); fm.method = "post"; fm.setAttribute("action", "/__go"); var iq = document.createElement("input"); iq.type = "hidden"; iq.name = "q"; iq.value = $("u").value; fm.appendChild(iq); document.documentElement.appendChild(fm); fm.submit(); }
       });
     });
     $("b").onclick = function () { history.back(); };
     $("f").onclick = function () { history.forward(); };
-    $("r").onclick = function () { location.reload(); };
+    $("r").onclick = function () { location.replace(cur()); };
     $("h").onclick = function () { location.href = "/__hub"; };
     $("dv").onclick = dvToggle;
     $("fs").onclick = function () {
@@ -945,7 +1007,7 @@ const meta = [
 // Weiterleitung auf die zuletzt geöffnete Seite dieses Tabs (window.name) – sonst Startseite
 const RESUME_JS =
   'try{var n=window.name;if(n&&n.indexOf("__hhh:")===0){var o=n.slice(6),i=o.indexOf("://");' +
-  'if(i>0){location.replace("/p/"+o.slice(0,i)+"/"+o.slice(i+3)+location.pathname+location.search+location.hash);}}}catch(e){}';
+  'if(i>0){window.__hhhR=1;location.replace("/p/"+o.slice(0,i)+"/"+o.slice(i+3)+location.pathname+location.search+location.hash);}}}catch(e){}';
 
 function indexHtml(resume) {
   return `<!doctype html><html lang="de"><head><meta charset="utf-8">
@@ -995,7 +1057,7 @@ const INDEX_RESUME = indexHtml(true);
 const INDEX_HUB = indexHtml(false);
 
 const BOOTSTRAP = `<!doctype html><meta charset="utf-8"><title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}">
-<body style="background:#161616"><script>${RESUME_JS}location.replace("/__hub");</script>`;
+<body style="background:#161616"><script>${RESUME_JS}if(!window.__hhhR)location.replace("/__hub");</script>`;
 
 function sendError(res, code, msg) {
   res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -1079,10 +1141,14 @@ function fallback(req, res, cookies) {
 }
 
 // Referer an Zielseiten minimieren: gleiche Herkunft → Pfad ohne Query; fremde Herkunft → nur Domain
-function outgoingReferer(req, target) {
+function outgoingReferer(req, target, cookies) {
   try {
     const ref = new URL(req.headers.referer || "");
-    const m = PROXY_PATH_RE.exec(ref.pathname + ref.search);
+    let m = PROXY_PATH_RE.exec(ref.pathname + ref.search);
+    if (!m && cookies && cookies.hhh_t && ref.pathname !== "/__hub") {
+      const o = validOrigin(decodeURIComponent(cookies.hhh_t));
+      if (o) { const q = new URL(o + ref.pathname + ref.search); m = [null, q.protocol.slice(0, -1), q.host, q.pathname, q.search]; }
+    }
     if (m) {
       const real = new URL(`${m[1]}://${m[2]}${m[3] || "/"}${m[4] || ""}`);
       return real.origin === target.origin ? real.origin + real.pathname : real.origin + "/";
@@ -1165,6 +1231,16 @@ const server = http.createServer(async (req, res) => {
       return sendError(res, 400, e.message);
     }
   }
+  if (reqUrl.pathname === "/__cookie" && req.method === "GET") {
+    let txt = "";
+    try {
+      const t = new URL(reqUrl.searchParams.get("u"));
+      const s = SESSIONS.get(cookies.hhh_sid);
+      if (s && /^https?:$/.test(t.protocol)) txt = cookieHeader(s, t, true);
+    } catch {}
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+    return res.end(txt);
+  }
   // document.cookie = "..." einer Seite → in den Cookie-Speicher des Proxys übernehmen
   if (reqUrl.pathname === "/__cookie" && req.method === "POST") {
     try {
@@ -1230,7 +1306,7 @@ const server = http.createServer(async (req, res) => {
       hits.push(now);
       sess.nav.set(key, hits);
       if (sess.nav.size > 50) sess.nav.delete(sess.nav.keys().next().value);
-      if (hits.length > 6) {
+      if (false) { // Schleifenbremse entfernt
         res.writeHead(200, withCookies({ "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }));
         return res.end(loopPage(target.href));
       }
@@ -1239,7 +1315,7 @@ const server = http.createServer(async (req, res) => {
       "user-agent": UA,
       accept: req.headers.accept || "*/*",
       "accept-language": ACCEPT_LANG,
-      referer: outgoingReferer(req, target),
+      referer: outgoingReferer(req, target, cookies),
       dnt: "1",
       "sec-gpc": "1",
     };
@@ -1373,6 +1449,8 @@ server.on("upgrade", (req, socket, head) => {
       const t = new URL(u.searchParams.get("url"));
       if (!/^(ws|wss|http|https):$/.test(t.protocol)) throw new Error("bad protocol");
       if (isTracker(t.hostname)) throw new Error("blocked");
+      const wsSess = SESSIONS.get(parseCookies(req.headers.cookie).hhh_sid);
+      const wsCk = wsSess ? cookieHeader(wsSess, new URL(t.href.replace(/^ws/, "http"))) : "";
       await assertPublicHost(t.hostname);
       const secure = /^(wss|https):$/.test(t.protocol);
       const port = Number(t.port) || (secure ? 443 : 80);
@@ -1385,6 +1463,7 @@ server.on("upgrade", (req, socket, head) => {
         const h = { ...req.headers, host: t.host, origin: t.origin.replace(/^ws/, "http") };
         for (const k of ["authorization", "cookie", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded", "via", "referer", "user-agent", "accept-language"]) delete h[k];
         h["user-agent"] = UA;
+        if (wsCk) h.cookie = wsCk;
         h["accept-language"] = ACCEPT_LANG;
         let raw = `GET ${t.pathname}${t.search} HTTP/1.1\r\n`;
         for (const [k, v] of Object.entries(h)) raw += `${k}: ${v}\r\n`;
