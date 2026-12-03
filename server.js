@@ -588,7 +588,13 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0) {
     var PWS = function (u, p) {
       var a;
       try { a = new URL(u, base()); } catch (e) { return p === undefined ? new OWS(u) : new OWS(u, p); }
-      var pu = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/__ws?url=" + encodeURIComponent(a.href);
+      var pu = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/__ws?url=" + encodeURIComponent(a.href) + "&o=" + encodeURIComponent(REAL.origin);
+      var wso = p === undefined ? new OWS(pu) : new OWS(pu, p);
+      try {
+        wso.addEventListener("close", function (ev) { if (ev.code !== 1000 && ev.code !== 1001) rep("warn", ["WebSocket geschlossen (Code " + ev.code + "): " + a.href]); });
+        wso.addEventListener("error", function () { rep("error", ["WebSocket-Fehler: " + a.href]); });
+      } catch (x) {}
+      return wso;
       return p === undefined ? new OWS(pu) : new OWS(pu, p);
     };
     PWS.prototype = OWS.prototype;
@@ -810,7 +816,7 @@ function workerMain(B) {
     var PWS = function (u, p) {
       var a;
       try { a = new URL(u, B); } catch (e) { return p === undefined ? new OWS(u) : new OWS(u, p); }
-      var pu = (self.location.protocol === "https:" ? "wss:" : "ws:") + "//" + self.location.host + "/__ws?url=" + encodeURIComponent(a.href);
+      var pu = (self.location.protocol === "https:" ? "wss:" : "ws:") + "//" + self.location.host + "/__ws?url=" + encodeURIComponent(a.href) + "&o=" + encodeURIComponent(new URL(B).origin);
       return p === undefined ? new OWS(pu) : new OWS(pu, p);
     };
     PWS.prototype = OWS.prototype;
@@ -1528,9 +1534,12 @@ server.on("upgrade", (req, socket, head) => {
         ? tlsMod.connect({ host: t.hostname, port, servername: t.hostname })
         : net.connect(port, t.hostname);
       up.on("error", () => socket.destroy());
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 30000);
       socket.on("error", () => up.destroy());
       up.once(secure ? "secureConnect" : "connect", () => {
-        const h = { ...req.headers, host: t.host, origin: t.origin.replace(/^ws/, "http") };
+        const po = validOrigin(u.searchParams.get("o") || "") || t.origin.replace(/^ws/, "http");
+        const h = { ...req.headers, host: t.host, origin: po };
         for (const k of ["authorization", "cookie", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded", "via", "referer", "user-agent", "accept-language"]) delete h[k];
         h["user-agent"] = UA;
         if (wsCk) h.cookie = wsCk;
@@ -1539,6 +1548,7 @@ server.on("upgrade", (req, socket, head) => {
         for (const [k, v] of Object.entries(h)) raw += `${k}: ${v}\r\n`;
         up.write(raw + "\r\n");
         if (head && head.length) up.write(head);
+        if (LOG) up.once("data", (d) => log("[WS]", t.href, String(d).split("\r\n")[0]));
         up.pipe(socket);
         socket.pipe(up);
       });
