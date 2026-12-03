@@ -1014,8 +1014,20 @@ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:c
 font:15px/1.55 system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
 main{width:min(560px,90vw)}
 h1{margin:0 0 26px;font-size:12px;font-weight:600;letter-spacing:.16em;text-transform:uppercase}
+main{position:relative;z-index:1}
+.bg{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:0}
+.bg .s{position:absolute;display:block;opacity:var(--o,.1);border:2px solid var(--fg);animation:hhhf 24s ease-in-out infinite alternate;will-change:transform}
+.bg .c{border-radius:50%}
+.bg .f{background:var(--fg);border-color:transparent}
+.bg .t{border:0;background:var(--fg);clip-path:polygon(50% 0,100% 100%,0 100%)}
+.bg .d{border:0;background:var(--fg);clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
+.bg .x{border:0;background:var(--fg);clip-path:polygon(35% 0,65% 0,65% 35%,100% 35%,100% 65%,65% 65%,65% 100%,35% 100%,35% 65%,0 65%,0 35%,35% 35%)}
+@keyframes hhhf{0%{transform:translate(0,0) rotate(0) scale(1)}50%{transform:translate(var(--dx),var(--dy)) rotate(calc(var(--r)*.5)) scale(1.18)}100%{transform:translate(calc(var(--dx)*-.7),calc(var(--dy)*.6)) rotate(var(--r)) scale(.85)}}
+@media (prefers-reduced-motion:reduce){.bg .s{animation:none}}
 `;
 
+// Zufällig floatende Formen im Hintergrund (jedes Laden anders)
+const BG = `<div class="bg" aria-hidden="true"></div><script>(function(){var c=document.querySelector(".bg");if(!c)return;var T=["c","c f","r","r f","t","d","x"],n=Math.min(30,Math.round(innerWidth*innerHeight/38000)+10);for(var i=0;i<n;i++){var e=document.createElement("i"),s=16+Math.random()*80,y=e.style;e.className="s "+T[Math.random()*T.length|0];y.left=Math.random()*100+"%";y.top=Math.random()*100+"%";y.width=y.height=s+"px";y.setProperty("--dx",(Math.random()*220-110)+"px");y.setProperty("--dy",(Math.random()*220-110)+"px");y.setProperty("--r",(Math.random()*360-180)+"deg");y.setProperty("--o",(.05+Math.random()*.1).toFixed(2));y.animationDuration=(16+Math.random()*26)+"s";y.animationDelay=(-Math.random()*40)+"s";c.appendChild(e);}})();<\/script>`;
 const meta = [
   "Keine Protokolle",
   ALLOW_TRACKERS ? null : "Tracker blockiert",
@@ -1049,7 +1061,7 @@ button:hover{opacity:.85}
 .hist .row:hover{background:var(--bg)}
 .hist .row b{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hist .row span{flex:none;color:var(--mut);font-size:12.5px;white-space:nowrap}
-</style></head><body><main>
+</style></head><body>${BG}<main>
 <h1>${NAME}</h1>
 <!--BANNER--><form action="/__go" method="post">
 <input name="q" placeholder="Adresse oder Suchbegriff" autofocus required autocomplete="off" spellcheck="false">
@@ -1078,14 +1090,50 @@ const INDEX_HUB = indexHtml(false);
 const BOOTSTRAP = `<!doctype html><meta charset="utf-8"><title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}">
 <body style="background:#161616"><script>${RESUME_JS}if(!window.__hhhR)location.replace("/__hub");</script>`;
 
-function sendError(res, code, msg) {
+// ---------- Neue Fehlerseiten ----------
+const ERR_KINDS = {
+  input: ["Ungültige Eingabe", "Das sieht nicht wie eine Adresse aus. Prüfe den Link oder gib einen Suchbegriff ein."],
+  404: ["Nicht gefunden", "Diese Seite gibt es hier nicht."],
+  dns: ["Adresse nicht gefunden", "Diese Domain existiert nicht oder ist gerade nicht erreichbar. Vielleicht ein Tippfehler?"],
+  timeout: ["Zu langsam", "Die Seite hat nicht rechtzeitig geantwortet. Versuch es gleich nochmal."],
+  refused: ["Verbindung abgelehnt", "Der Server nimmt gerade keine Verbindungen an."],
+  reset: ["Verbindung abgebrochen", "Die Verbindung wurde mittendrin unterbrochen."],
+  tls: ["Sicherheitsproblem", "Das Zertifikat der Seite ist ungültig oder die verschlüsselte Verbindung kam nicht zustande."],
+  bot: ["Bot-Schutz", ""],
+  private: ["Gesperrt", "Interne und private Adressen sind aus Sicherheitsgründen nicht erlaubt."],
+  big: ["Zu groß", "Diese Seite ist für den Proxy zu groß."],
+  rate: ["Langsam, langsam", "Von dieser Verbindung kamen zu viele Anfragen. Warte kurz und versuch es dann erneut."],
+  generic: ["Das hat nicht geklappt", ""],
+};
+function sendError(res, code, msg, kind, detail) {
+  if (!kind) kind = code === 400 ? "input" : code === 404 ? "404" : code === 429 ? "rate" : "generic";
+  const k = ERR_KINDS[kind] || ERR_KINDS.generic;
+  const text = k[1] || msg || "Unbekannter Fehler.";
+  const tech = [code, kind, detail, msg].filter(Boolean).join(" · ");
+  const retry = kind === "input" ? "" : `<button class="btn alt" onclick="location.reload()">Nochmal versuchen</button>`;
+  res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+  res.end(`<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}"><style>${BASE_CSS}
+.err{border:1px solid var(--fg);background:var(--card);padding:26px}
+.code{font-size:clamp(64px,22vw,110px);font-weight:800;line-height:1;letter-spacing:-.04em;color:transparent;-webkit-text-stroke:2px var(--fg);animation:hhhw 3.4s ease-in-out infinite}
+@keyframes hhhw{0%,100%{transform:translateY(0) skewX(0)}40%{transform:translateY(-7px) skewX(-4deg)}60%{transform:translateY(-7px) skewX(4deg)}}
+.tag{margin:8px 0 16px;font-size:11px;font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--mut)}
+h2{margin:0 0 8px;font-size:18px}p{margin:0 0 22px;color:var(--mut)}
+.btns{display:flex;flex-wrap:wrap;gap:10px}
+.btn{display:inline-block;padding:10px 20px;background:var(--btn);color:var(--btnfg);text-decoration:none;font:inherit;font-weight:600;border:0;cursor:pointer}
+.btn.alt{background:transparent;color:var(--fg);border:1px solid var(--fg)}
+details{margin-top:20px;font-size:12.5px;color:var(--mut)}summary{cursor:pointer}
+details code{display:block;margin-top:8px;padding:8px 10px;border:1px solid var(--line);word-break:break-all}
+</style></head><body>${BG}<main><h1>${NAME}</h1><div class="err"><div class="code">${esc(code)}</div><div class="tag">Fehler · ${esc(k[0])}</div><h2>${esc(k[0])}</h2><p>${esc(text)}</p><div class="btns"><a class="btn" href="/__hub">Zur Startseite</a>${retry}<button class="btn alt" onclick="history.back()">Zurück</button></div><details><summary>Technische Details</summary><code>${esc(tech)}</code></details></div></main></body></html>`);
+}
+function sendErrorOld(res, code, msg) {
   res.writeHead(code, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
   res.end(`<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${NAME}</title><link rel="icon" type="image/png" href="${FAVICON}"><style>${BASE_CSS}
 .box{border:1px solid var(--fg);background:var(--card);padding:26px}
 h2{margin:0 0 8px;font-size:16px}p{margin:0 0 22px;color:var(--mut)}
 a{display:inline-block;padding:10px 20px;background:var(--btn);color:var(--btnfg);text-decoration:none;font-weight:600}
-</style></head><body><main><h1>${NAME}</h1><div class="box"><h2>Das hat nicht geklappt</h2><p>${esc(msg)}</p><a href="/__hub">Zur Startseite</a></div></main></body></html>`);
+</style></head><body>${BG}<main><h1>${NAME}</h1><div class="box"><h2>Das hat nicht geklappt</h2><p>${esc(msg)}</p><a href="/__hub">Zur Startseite</a></div></main></body></html>`);
 }
 
 // ---------- Verlauf ("Zuletzt besucht") ----------
@@ -1129,7 +1177,7 @@ h2{margin:0 0 8px;font-size:16px}p{margin:0 0 22px;color:var(--mut)}
 .btns{display:flex;flex-wrap:wrap;gap:10px}
 a{display:inline-block;padding:10px 20px;background:var(--btn);color:var(--btnfg);text-decoration:none;font-weight:600}
 a.alt{background:transparent;color:var(--fg);border:1px solid var(--fg)}
-</style></head><body><main><h1>${NAME}</h1><div class="box"><h2>Die Seite lädt sich ständig neu</h2><p>${esc(host)} hat sich mehrfach hintereinander neu geladen. Meist ist das eine Bot-Prüfung der Seite, die der Proxy nicht bestehen kann. Der Proxy hat die Schleife gestoppt.</p><div class="btns"><a href="/__hub">Zur Startseite</a><a class="alt" href="${esc(retry)}">Trotzdem nochmal versuchen</a></div></div></main></body></html>`;
+</style></head><body>${BG}<main><h1>${NAME}</h1><div class="box"><h2>Die Seite lädt sich ständig neu</h2><p>${esc(host)} hat sich mehrfach hintereinander neu geladen. Meist ist das eine Bot-Prüfung der Seite, die der Proxy nicht bestehen kann. Der Proxy hat die Schleife gestoppt.</p><div class="btns"><a href="/__hub">Zur Startseite</a><a class="alt" href="${esc(retry)}">Trotzdem nochmal versuchen</a></div></div></main></body></html>`;
 }
 
 function validOrigin(o) {
@@ -1212,8 +1260,8 @@ const server = http.createServer(async (req, res) => {
     return res.end("Login nötig");
   }
   if (limited(req)) {
-    res.writeHead(429, { "retry-after": "30" });
-    return res.end("Zu viele Anfragen");
+    res.setHeader("retry-after", "30");
+    return sendError(res, 429, "Zu viele Anfragen.", "rate");
   }
   const reqUrl = new URL(req.url, "http://localhost");
   const cookies = parseCookies(req.headers.cookie);
@@ -1454,7 +1502,10 @@ const server = http.createServer(async (req, res) => {
     log(`[ERR] ${req.method} ${target ? target.href : req.url} – ${e.message}`);
     if (res.headersSent) return res.destroy();
     const timeout = e.name === "AbortError" || e.name === "TimeoutError" || /timeout/.test(e.message || "");
-    sendError(res, 502, timeout ? "Zeitüberschreitung beim Laden der Seite." : e.message);
+    const cc = String((e.cause && e.cause.code) || e.code || "");
+    const msg0 = String(e.message || "");
+    const kind = timeout ? "timeout" : /ENOTFOUND|EAI_AGAIN/.test(cc) ? "dns" : cc === "ECONNREFUSED" ? "refused" : /ECONNRESET|EPIPE|UND_ERR|ECONNABORTED/.test(cc) ? "reset" : /CERT|SSL|TLS|DEPTH_ZERO|UNABLE_TO_VERIFY|HOSTNAME_MISMATCH/.test(cc) ? "tls" : /Bot-Schutz/.test(msg0) ? "bot" : /interne Adressen/.test(msg0) ? "private" : /zu groß/.test(msg0) ? "big" : "generic";
+    sendError(res, 502, msg0 === "fetch failed" && cc ? "Verbindung fehlgeschlagen (" + cc + ")." : msg0, kind, target && target.host);
   }
 });
 
