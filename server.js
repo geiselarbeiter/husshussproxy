@@ -1284,6 +1284,21 @@ const server = http.createServer(async (req, res) => {
     });
     return res.end(INDEX_HUB.replace("<!--BANNER-->", () => bannerHtml()).replace("<!--HISTORY-->", () => histHtml(cookies.hhh_h)));
   }
+  if (reqUrl.pathname === "/__ws") {
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+    return res.end("Normale HTTP-Anfrage an /__ws angekommen, kein Upgrade. connection: " + (req.headers.connection || "-") + " | upgrade: " + (req.headers.upgrade || "-"));
+  }
+  if (reqUrl.pathname === "/__wsdiag") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WS-Diagnose</title><body style="font:15px/1.6 monospace;background:#161616;color:#e8e8e8;padding:16px"><script>
+function p(s){var d=document.createElement("div");d.textContent=s;document.body.appendChild(d)}
+var base=(location.protocol==="https:"?"wss:":"ws:")+"//"+location.host;
+function t1(next){p("Test 1: Browser -> Server (Echo)");var ok=0,w=new WebSocket(base+"/__wsecho");w.onmessage=function(e){ok=1;p("1 OK: "+e.data)};w.onclose=function(e){p("1 CLOSE Code "+e.code+(ok?"":" -> Server per WebSocket NICHT erreichbar"));next()}}
+function t2(next){p("Test 2: Browser -> Proxy -> Discord");var ok=0,w=new WebSocket(base+"/__ws?o="+encodeURIComponent("https://discord.com")+"&url="+encodeURIComponent("wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream"));w.onmessage=function(){ok=1;p("2 OK: Discord antwortet");w.close()};w.onclose=function(e){p("2 CLOSE Code "+e.code+(ok?"":" -> kein Erfolg"));next()}}
+function t3(){p("Test 3: normale Anfrage an /__ws");fetch("/__ws").then(function(r){return r.text()}).then(function(x){p("3 "+x)}).catch(function(e){p("3 Fehler: "+e)})}
+t1(function(){t2(t3)});
+<\/script>`);
+  }
   if (reqUrl.pathname === "/__wscheck") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WS-Test</title><body style="font:15px/1.6 monospace;background:#161616;color:#e8e8e8;padding:16px"><script>
@@ -1562,6 +1577,15 @@ server.on("upgrade", (req, socket, head) => {
     try {
       if (!authorized(req)) { socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n"); return; }
       const u = new URL(req.url, "http://x");
+      if (u.pathname === "/__wsecho") {
+        const wk = req.headers["sec-websocket-key"] || "";
+        const acc = crypto.createHash("sha1").update(wk + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        const msg = Buffer.from("Tunnel ok: Browser erreicht den Server per WebSocket");
+        socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n");
+        socket.write(Buffer.concat([Buffer.from([0x81, msg.length]), msg]));
+        setTimeout(() => socket.end(), 1500);
+        return;
+      }
       if (u.pathname !== "/__ws") throw new Error("bad path");
       const t = new URL(u.searchParams.get("url"));
       if (!/^(ws|wss|http|https):$/.test(t.protocol)) throw new Error("bad protocol");
