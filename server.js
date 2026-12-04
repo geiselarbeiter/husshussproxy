@@ -1660,9 +1660,11 @@ server.on("upgrade", (req, socket, head) => {
         for (const k of Object.keys(h)) if (!/^(host|origin|upgrade|connection|sec-websocket-(key|version|extensions|protocol)|pragma|cache-control)$/i.test(k)) delete h[k];
         h["user-agent"] = UA;
         if (wsCk) h.cookie = wsCk;
-        h["accept-language"] = ACCEPT_LANG;
+        h.connection = "Upgrade";
+        h.upgrade = "websocket";
         let raw = `GET ${t.pathname}${t.search} HTTP/1.1\r\n`;
-        for (const [k, v] of Object.entries(h)) raw += `${k}: ${v}\r\n`;
+        const WSN = { host: "Host", origin: "Origin", "user-agent": "User-Agent", connection: "Connection", upgrade: "Upgrade", "sec-websocket-version": "Sec-WebSocket-Version", "sec-websocket-key": "Sec-WebSocket-Key", "sec-websocket-protocol": "Sec-WebSocket-Protocol", cookie: "Cookie" };
+        for (const k of Object.keys(WSN)) if (h[k]) raw += `${WSN[k]}: ${h[k]}\r\n`;
         up.write(raw + "\r\n");
         if (head && head.length) up.write(head);
         if (LOG) up.once("data", (d) => log("[WS]", t.href, String(d).split("\r\n")[0]));
