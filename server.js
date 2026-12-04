@@ -391,7 +391,7 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0) {
       var e = { t: Date.now(), l: level, f: isTop ? "" : REAL.host, a: [] };
       for (var i = 0; i < args.length; i++) {
         var v = args[i];
-        try { e.a.push(v instanceof Error ? (v.stack || v.message) : (v && typeof v === "object" ? JSON.stringify(v) : String(v))); }
+        try { e.a.push(v instanceof Error ? ((v.name || "Error") + ": " + v.message + "\n" + (v.stack || "")) : (v && typeof v === "object" ? (v.message ? (v.name || "Error") + ": " + v.message + "\n" + (v.stack || "") : JSON.stringify(v)) : String(v))); }
         catch (x) { try { e.a.push(String(v)); } catch (y) { e.a.push("[?]"); } }
       }
       var b = T.__hhhBuf || (T.__hhhBuf = []);
@@ -1284,6 +1284,47 @@ const server = http.createServer(async (req, res) => {
     });
     return res.end(INDEX_HUB.replace("<!--BANNER-->", () => bannerHtml()).replace("<!--HISTORY-->", () => histHtml(cookies.hhh_h)));
   }
+  if (reqUrl.pathname === "/__wscheck") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WS-Test</title><body style="font:15px/1.6 monospace;background:#161616;color:#e8e8e8;padding:16px"><script>
+function p(s){var d=document.createElement("div");d.textContent=s;document.body.appendChild(d)}
+p("Test: Browser -> Proxy -> gateway.discord.gg");
+var w=new WebSocket((location.protocol==="https:"?"wss:":"ws:")+"//"+location.host+"/__ws?o="+encodeURIComponent("https://discord.com")+"&url="+encodeURIComponent("wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream"));
+w.binaryType="arraybuffer";
+w.onopen=function(){p("OPEN: Tunnel steht")};
+w.onmessage=function(e){p("OK: Discord hat geantwortet, der Tunnel funktioniert");w.close()};
+w.onerror=function(){p("FEHLER: Verbindung kam nicht zustande")};
+w.onclose=function(e){p("CLOSE, Code "+e.code)};
+setTimeout(function(){p("(10 s um)")},10000);
+<\/script>`);
+  }
+  if (reqUrl.pathname === "/__wstest") {
+    const hostT = (reqUrl.searchParams.get("h") || "gateway.discord.gg").replace(/[^a-z0-9.-]/gi, "");
+    const lines = [];
+    const done = (x) => {
+      if (x) lines.push(x);
+      if (res.headersSent) return;
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      res.end(lines.join("\n") + "\n");
+    };
+    try {
+      await assertPublicHost(hostT);
+      const key = crypto.randomBytes(16).toString("base64");
+      const up = tlsMod.connect({ host: hostT, port: 443, servername: hostT });
+      let buf = "";
+      const timer = setTimeout(() => { up.destroy(); done("TIMEOUT nach 10 s" + (buf ? "\nAntwort bisher:\n" + buf : "")); }, 10000);
+      up.on("error", (e) => { clearTimeout(timer); done("FEHLER: " + e.message); });
+      up.once("secureConnect", () => {
+        lines.push("Server -> " + hostT + ": TLS ok");
+        up.write("GET /?encoding=json&v=9&compress=zlib-stream HTTP/1.1\r\nHost: " + hostT + "\r\nOrigin: https://discord.com\r\nUser-Agent: " + UA + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n\r\n");
+      });
+      up.on("data", (d) => {
+        buf += d.toString("latin1");
+        if (buf.includes("\r\n\r\n")) { clearTimeout(timer); up.destroy(); done("Antwort:\n" + buf.split("\r\n\r\n")[0]); }
+      });
+    } catch (e) { done("FEHLER: " + e.message); }
+    return;
+  }
   if (reqUrl.pathname === "/__clear") {
     res.writeHead(302, { location: "/__hub", "cache-control": "no-store", "set-cookie": [cookieStr(req, "hhh_h", "", 0)] });
     return res.end();
@@ -1533,7 +1574,7 @@ server.on("upgrade", (req, socket, head) => {
       const up = secure
         ? tlsMod.connect({ host: t.hostname, port, servername: t.hostname })
         : net.connect(port, t.hostname);
-      up.on("error", () => socket.destroy());
+      up.on("error", (e) => { log("[WS-ERR]", t.host, e.message); socket.destroy(); });
       socket.setNoDelay(true);
       socket.setKeepAlive(true, 30000);
       socket.on("error", () => up.destroy());
@@ -1541,6 +1582,7 @@ server.on("upgrade", (req, socket, head) => {
         const po = validOrigin(u.searchParams.get("o") || "") || t.origin.replace(/^ws/, "http");
         const h = { ...req.headers, host: t.host, origin: po };
         for (const k of ["authorization", "cookie", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded", "via", "referer", "user-agent", "accept-language"]) delete h[k];
+        for (const k of Object.keys(h)) if (!/^(host|origin|upgrade|connection|sec-websocket-(key|version|extensions|protocol)|pragma|cache-control)$/i.test(k)) delete h[k];
         h["user-agent"] = UA;
         if (wsCk) h.cookie = wsCk;
         h["accept-language"] = ACCEPT_LANG;
