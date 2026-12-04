@@ -47,6 +47,9 @@ const log = (...a) => { if (LOG) console.log(...a); };
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const ACCEPT_LANG = "en-US,en;q=0.9";
+// Roblox und sein Captcha (Arkose Labs) bekommen die echte Browser-Kennung, weil das Captcha sie mit dem Gerät abgleicht
+const REAL_UA_HOSTS = /(^|\.)(roblox\.com|rbxcdn\.com|robloxlabs\.com|arkoselabs\.com|funcaptcha\.com)$/i;
+const uaFor = (host, req) => (REAL_UA_HOSTS.test(host) && req && req.headers["user-agent"]) || UA;
 
 // Header, die NICHT zur Zielseite weitergereicht werden (Privatsphäre bzw. vom Proxy selbst gesetzt).
 // Alles andere (z. B. x-csrf-token, x-requested-with, authorization) geht durch.
@@ -988,7 +991,7 @@ function rewriteHtml(html, base, topLevel, ck) {
   const j = JSON.stringify(base).replace(/</g, "\\u003c");
   const ckJ = JSON.stringify(ck || "").replace(/</g, "\\u003c");
   let inject = (SPOOF && !NO_JS && topLevel ? `<script>try{var u=new URL(${j});history.replaceState(history.state,"",u.pathname+u.search+location.hash);}catch(e){}</script>` : "") + `<title data-hhh>${NAME}</title><link rel="icon" type="image/png" data-hhh href="${FAVICON}"><link rel="shortcut icon" type="image/png" data-hhh href="${FAVICON}">`;
-  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC},${ckJ},${JSON.stringify(UA)});</script>`;
+  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC},${ckJ},${JSON.stringify(REAL_UA_HOSTS.test(new URL(base).hostname) ? "" : UA)});</script>`;
   if (topLevel && !NO_JS) inject += `<script>(${BAR_SRC})(${j});</script>`;
 
   const headRe = /<head(?:\s[^>]*)?>/i;
@@ -1427,6 +1430,21 @@ setTimeout(function(){p("(10 s um)")},10000);
   let target;
   try {
     target = new URL(`${m[1]}://${m[2]}${m[3]}${m[4] || ""}`);
+    {
+      // Seiten bauen Adressen oft aus dem Hostnamen (z. B. "apis." + Domain): Proxy-Domain -> echte Domain der aktuellen Seite
+      const ph = String(req.headers.host || "").split(":")[0].toLowerCase();
+      const th = target.hostname.toLowerCase();
+      if (ph && th.endsWith("." + ph)) {
+        let site = "";
+        try { const rm = PROXY_PATH_RE.exec(new URL(req.headers.referer || "").pathname); if (rm) site = rm[2].split(":")[0]; } catch {}
+        if (!site && cookies.hhh_t) { try { site = new URL(decodeURIComponent(cookies.hhh_t)).hostname; } catch {} }
+        if (site && site !== ph) {
+          const labels = site.split(".");
+          const base = labels.length > 2 ? labels.slice(1).join(".") : site;
+          target.hostname = th.slice(0, th.length - ph.length) + base;
+        }
+      }
+    }
 
     // Worker-Skripte sind vom Seiten-Shim mit ?__hhhw=1 markiert (Marker wird entfernt)
     const isWorker = target.searchParams.get("__hhhw") === "1";
@@ -1460,7 +1478,7 @@ setTimeout(function(){p("(10 s um)")},10000);
       }
     }
     const headers = {
-      "user-agent": UA,
+      "user-agent": uaFor(target.hostname, req),
       accept: req.headers.accept || "*/*",
       "accept-language": ACCEPT_LANG,
       referer: outgoingReferer(req, target, cookies),
