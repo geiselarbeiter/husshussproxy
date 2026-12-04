@@ -1288,6 +1288,16 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
     return res.end("Normale HTTP-Anfrage an /__ws angekommen, kein Upgrade. connection: " + (req.headers.connection || "-") + " | upgrade: " + (req.headers.upgrade || "-"));
   }
+  if (reqUrl.pathname === "/__wsdbgpage") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WS-Debug</title><body style="font:13px/1.5 monospace;background:#161616;color:#e8e8e8;padding:16px"><script>
+function p(s){var d=document.createElement("pre");d.style.whiteSpace="pre-wrap";d.style.wordBreak="break-all";d.textContent=s;document.body.appendChild(d)}
+p("Frage Discord mit genau den Headern deines Browsers ...");
+var w=new WebSocket((location.protocol==="https:"?"wss:":"ws:")+"//"+location.host+"/__wsdbg?o="+encodeURIComponent("https://discord.com")+"&url="+encodeURIComponent("wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream"));
+w.onmessage=function(e){p(e.data)};
+w.onclose=function(e){p("CLOSE Code "+e.code)};
+<\/script>`);
+  }
   if (reqUrl.pathname === "/__wsdiag") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WS-Diagnose</title><body style="font:15px/1.6 monospace;background:#161616;color:#e8e8e8;padding:16px"><script>
@@ -1577,6 +1587,47 @@ server.on("upgrade", (req, socket, head) => {
     try {
       if (!authorized(req)) { socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n"); return; }
       const u = new URL(req.url, "http://x");
+      if (u.pathname === "/__wsdbg") {
+        let said = false;
+        const say = (txt) => {
+          if (said) return;
+          said = true;
+          const wk = req.headers["sec-websocket-key"] || "";
+          const acc = crypto.createHash("sha1").update(wk + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+          const b = Buffer.from(String(txt).slice(0, 30000));
+          let hd;
+          if (b.length < 126) hd = Buffer.from([0x81, b.length]);
+          else { hd = Buffer.alloc(4); hd[0] = 0x81; hd[1] = 126; hd.writeUInt16BE(b.length, 2); }
+          socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n");
+          socket.write(Buffer.concat([hd, b]));
+          setTimeout(() => socket.end(), 1500);
+        };
+        try {
+          const t2 = new URL(u.searchParams.get("url"));
+          await assertPublicHost(t2.hostname);
+          const h2 = { ...req.headers, host: t2.host, origin: validOrigin(u.searchParams.get("o") || "") || "https://discord.com" };
+          for (const k of Object.keys(h2)) if (!/^(host|origin|upgrade|connection|sec-websocket-(key|version|extensions|protocol)|pragma|cache-control)$/i.test(k)) delete h2[k];
+          h2["user-agent"] = UA;
+          h2["accept-language"] = ACCEPT_LANG;
+          const s2 = SESSIONS.get(parseCookies(req.headers.cookie).hhh_sid);
+          const ck2 = s2 ? cookieHeader(s2, new URL(t2.href.replace(/^ws/, "http"))) : "";
+          if (ck2) h2.cookie = ck2;
+          let sent = "GET " + t2.pathname + t2.search + " HTTP/1.1\r\n";
+          for (const [k, v] of Object.entries(h2)) sent += k + ": " + v + "\r\n";
+          sent += "\r\n";
+          const shown = sent.replace(/\r\ncookie: [^\r]*/i, "\r\ncookie: (" + ck2.length + " Zeichen, nicht angezeigt)");
+          const up2 = tlsMod.connect({ host: t2.hostname, port: 443, servername: t2.hostname });
+          let buf2 = "";
+          const tm = setTimeout(() => { up2.destroy(); say("TIMEOUT\n\nGesendet:\n" + shown + "\nAntwort bisher:\n" + buf2); }, 8000);
+          up2.on("error", (e) => { clearTimeout(tm); say("FEHLER: " + e.message + "\n\nGesendet:\n" + shown); });
+          up2.once("secureConnect", () => up2.write(sent));
+          up2.on("data", (d) => {
+            buf2 += d.toString("latin1");
+            if (buf2.includes("\r\n\r\n")) { clearTimeout(tm); up2.destroy(); say("Gesendet:\n" + shown + "\nAntwort:\n" + buf2.split("\r\n\r\n")[0].replace(/set-cookie:[^\r]*/gi, "set-cookie: (gekürzt)")); }
+          });
+        } catch (e) { say("FEHLER: " + e.message); }
+        return;
+      }
       if (u.pathname === "/__wsecho") {
         const wk = req.headers["sec-websocket-key"] || "";
         const acc = crypto.createHash("sha1").update(wk + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
