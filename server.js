@@ -109,7 +109,11 @@ const TRACKERS = [
   "licdn.com/analytics", "snap.licdn.com", "bat.bing.com", "stats.g.doubleclick.net", "trafficjunky.net", "exoclick.com",
 ];
 const TRACKER_HOSTS = TRACKERS.filter((d) => !d.includes("/"));
-const isTracker = (host) => !ALLOW_TRACKERS && TRACKER_HOSTS.some((d) => host === d || host.endsWith("." + d));
+// Werbe-SDKs, die Spieleportale zum Starten brauchen (Google IMA/GPT). Mit BLOCK_AD_SDK=1 wieder blockieren.
+const AD_SDK = ["doubleclick.net", "googlesyndication.com", "googletagservices.com", "imasdk.googleapis.com", "2mdn.net", "adservice.google.com", "googleadservices.com"];
+const AD_SDK_OK = process.env.BLOCK_AD_SDK !== "1";
+const isAdSdk = (host) => AD_SDK.some((d) => host === d || host.endsWith("." + d));
+const isTracker = (host) => !ALLOW_TRACKERS && !(AD_SDK_OK && isAdSdk(host)) && TRACKER_HOSTS.some((d) => host === d || host.endsWith("." + d));
 
 const TRACK_PARAMS = /^(utm_[a-z0-9_]+|fbclid|gclid|gclsrc|dclid|msclkid|yclid|twclid|ttclid|igshid|mc_eid|mc_cid|_ga|_gl|vero_id|s_kwcid|ef_id|wickedid)$/i;
 function stripTracking(u) {
@@ -1430,7 +1434,12 @@ setTimeout(function(){p("(10 s um)")},10000);
 
     // Werbe-/Tracking-Server: sofort blockieren (schneller, privater)
     if (isTracker(target.hostname)) {
-      res.writeHead(403, withCookies({ "x-hhh-blocked": "tracker", "content-length": "0" }));
+      if (req.headers["sec-fetch-dest"] === "script") {
+      const stub = "/* hhh: blocked */\n";
+      res.writeHead(200, withCookies({ "x-hhh-blocked": "tracker", "content-type": "application/javascript; charset=utf-8", "cache-control": "no-store", "content-length": Buffer.byteLength(stub) }));
+      return res.end(stub);
+    }
+    res.writeHead(403, withCookies({ "x-hhh-blocked": "tracker", "content-length": "0" }));
       return res.end();
     }
     stripTracking(target);
