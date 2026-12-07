@@ -1,5 +1,6 @@
-// Huss Huss Hub – Web-Proxy v8 · Node.js 18+, keine Abhängigkeiten.
-// Neu in v8: bunte Hintergrundformen + Einstellungsmenü (⚙) auf der Startseite (Design, Formen, Farben, Animation, Menge).
+// Huss Huss Hub – Web-Proxy v9 · Node.js 18+, keine Abhängigkeiten.
+// Neu in v9: richtige Einstellungen (⚙ auf der Startseite): Start, Verlauf, Sprache, Suchmaschine, Design, Seitenzoom,
+//   Tracker/Tracking-Parameter, WebRTC, JavaScript, Cookies & Websitedaten löschen.
 // Start: node server.js  →  http://localhost:3000
 //
 // Neu in v6:
@@ -178,12 +179,37 @@ function normalizeInput(raw) {
   return url;
 }
 
-function resolveQuery(q) {
+const SEARCH = {
+  ddg: "https://duckduckgo.com/html/?q=",
+  google: "https://www.google.com/search?q=",
+  bing: "https://www.bing.com/search?q=",
+  brave: "https://search.brave.com/search?q=",
+  startpage: "https://www.startpage.com/do/search?q=",
+  ecosia: "https://www.ecosia.org/search?q=",
+};
+// Einstellungen aus dem Cookie hhh_cfg (setzt das Einstellungsmenü); nur bekannte Werte werden übernommen
+function readCfg(raw) {
+  let j = {};
+  try { j = JSON.parse(decodeURIComponent(raw || "")) || {}; } catch {}
+  const o = {};
+  if (typeof j.se === "string" && SEARCH[j.se]) o.se = j.se;
+  if (j.start === "home") o.start = "home";
+  if (j.hist === false) o.hist = false;
+  if (j.trk === false) o.trk = false;
+  if (j.params === false) o.params = false;
+  if (typeof j.rtc === "boolean") o.rtc = j.rtc;
+  if (j.js === false) o.js = false;
+  const z = Number(j.zoom);
+  if (z >= 50 && z <= 200) o.zoom = Math.round(z);
+  if (typeof j.lang === "string" && /^[a-z]{2}(-[A-Za-z]{2})?$/.test(j.lang)) o.lang = j.lang;
+  return o;
+}
+function resolveQuery(q, se) {
   q = (q || "").trim();
   if (!q) return null;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(q)) return q;
   if (!/\s/.test(q) && /^[^\s/]+\.[a-z]{2,}(:\d+)?([/?#].*)?$/i.test(q)) return "https://" + q;
-  return "https://duckduckgo.com/html/?q=" + encodeURIComponent(q);
+  return (SEARCH[se] || SEARCH.ddg) + encodeURIComponent(q);
 }
 
 // ---------- Cookies ----------
@@ -284,7 +310,7 @@ function rewriteCss(css, base) {
 }
 
 // === Läuft im Browser der Zielseite (auch in iframes) ===
-function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0) {
+function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
   var ORIGIN = location.origin;
   var REAL = new URL(B);
   var isTop = window.top === window.self;
@@ -324,8 +350,8 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0) {
       navigator.mediaDevices.enumerateDevices = function () { return Promise.resolve([]); };
     }
     if ("getBattery" in navigator) Object.defineProperty(Navigator.prototype, "getBattery", { value: undefined, configurable: true });
-    Object.defineProperty(Navigator.prototype, "language", { get: function () { return "en-US"; }, configurable: true });
-    var LANGS = Object.freeze(["en-US", "en"]);
+    Object.defineProperty(Navigator.prototype, "language", { get: function () { return LANG || "en-US"; }, configurable: true });
+    var LANGS = Object.freeze(LANG ? [LANG, LANG.split("-")[0]] : ["en-US", "en"]);
     try {
       if (UA0) {
         var uaV = (/Chrome\/(\d+)/.exec(UA0) || [])[1] || "124";
@@ -946,7 +972,10 @@ const BAR_SRC = barMain.toString();
 // Platzhalter für Skript-Inhalte (private Unicode-Zeichen, kommen in echtem HTML praktisch nie vor)
 const PH_O = "\uE000", PH_C = "\uE001";
 
-function rewriteHtml(html, base, topLevel, ck) {
+function rewriteHtml(html, base, topLevel, ck, o) {
+  o = o || {};
+  const NO_JS = process.env.NO_JS === "1" || o.js === false;
+  const ALLOW_WEBRTC = o.rtc != null ? o.rtc : process.env.ALLOW_WEBRTC === "1";
   if (NO_JS) {
     html = html
       .replace(/<script(?:\s[^>]*)?>[\s\S]*?<\/script\s*>/gi, "")
@@ -992,9 +1021,10 @@ function rewriteHtml(html, base, topLevel, ck) {
   const j = JSON.stringify(base).replace(/</g, "\\u003c");
   const ckJ = JSON.stringify(ck || "").replace(/</g, "\\u003c");
   let inject = (SPOOF && !NO_JS && topLevel ? `<script>try{var u=new URL(${j});history.replaceState(history.state,"",u.pathname+u.search+location.hash);}catch(e){}</script>` : "") + `<title data-hhh>${NAME}</title><link rel="icon" type="image/png" data-hhh href="${FAVICON}"><link rel="shortcut icon" type="image/png" data-hhh href="${FAVICON}">`;
-  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC},${ckJ},${JSON.stringify(REAL_UA_HOSTS.test(new URL(base).hostname) ? "" : UA)});</script>`;
+  if (!NO_JS) inject += `<script>(${SHIM_SRC})(${j},${SPOOF},${JSON.stringify(NAME)},${ALLOW_WEBRTC},${ckJ},${JSON.stringify(REAL_UA_HOSTS.test(new URL(base).hostname) ? "" : UA)},${JSON.stringify(o.lang || "en-US")});</script>`;
   if (topLevel && !NO_JS) inject += `<script>(${BAR_SRC})(${j});</script>`;
 
+  if (topLevel && o.zoom && o.zoom !== 100) inject += `<style data-hhh>body{zoom:${o.zoom / 100}}</style>`;
   const headRe = /<head(?:\s[^>]*)?>/i;
   const htmlRe = /<html(?:\s[^>]*)?>/i;
   if (headRe.test(html)) html = html.replace(headRe, (m) => m + inject);
@@ -1085,9 +1115,21 @@ button:hover{opacity:.85}
 #sg:hover{background:var(--bg);opacity:1}
 #sp{position:fixed;inset:0;z-index:10;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center}
 #sp[hidden]{display:none}
-#sp .box{width:min(380px,90vw);border:1px solid var(--fg);background:var(--card);padding:20px}
+#sp .box{width:min(660px,94vw);height:min(540px,88vh);border:1px solid var(--fg);background:var(--card);display:flex;overflow:hidden}
 #sp h2{margin:0 0 14px;font-size:12px;font-weight:600;letter-spacing:.16em;text-transform:uppercase}
-#sp label{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line);font-size:14px}
+#sp label,#sp .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--line);font-size:14px}
+#sp small{display:block;color:var(--mut);font-size:12px;font-weight:400;margin-top:2px}
+#sp .snav{flex:none;width:168px;border-right:1px solid var(--line);padding:18px 0;display:flex;flex-direction:column}
+#sp .snav h2{padding:0 18px}
+#sp .snav button{display:block;width:100%;text-align:left;padding:10px 18px;border:0;border-left:3px solid transparent;background:transparent;color:var(--mut);font:inherit;font-size:14px;cursor:pointer}
+#sp .snav button:hover{color:var(--fg);background:var(--bg);opacity:1}
+#sp .snav button.on{color:var(--fg);border-left-color:var(--fg);font-weight:600}
+#sp .scont{flex:1;min-width:0;overflow-y:auto;padding:18px 22px}
+#sp .scont section{display:none}
+#sp .scont section.on{display:block}
+#sp .scont h3{margin:0 0 8px;font-size:17px}
+#sp .row .act{margin:0;justify-content:flex-end}
+@media(max-width:560px){#sp .box{flex-direction:column;height:92vh}#sp .snav{width:auto;flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid var(--line);padding:0}#sp .snav h2{display:none}#sp .snav button{width:auto;white-space:nowrap;border-left:0;border-bottom:3px solid transparent}#sp .snav button.on{border-bottom-color:var(--fg)}}
 #sp select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);padding:5px 8px}
 #sp input[type=checkbox]{flex:none;width:18px;height:18px;padding:0;accent-color:var(--fg)}
 #sp .act{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
@@ -1101,8 +1143,31 @@ button:hover{opacity:.85}
 </form>
 <!--HISTORY-->
 <div class="meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
-<button id="sg" type="button" title="Einstellungen" aria-label="Einstellungen">⚙</button><div id="sp" hidden><div class="box"><h2>Einstellungen</h2><label>Darstellung<select id="s-theme"><option value="auto">Automatisch</option><option value="light">Hell</option><option value="dark">Dunkel</option></select></label><label>Hintergrundformen<input type="checkbox" id="s-shapes"></label><label>Bunte Farben<input type="checkbox" id="s-colors"></label><label>Animation<input type="checkbox" id="s-anim"></label><label>Menge<select id="s-dens"><option value="0.5">Wenig</option><option value="1">Normal</option><option value="1.7">Viel</option></select></label><div class="act"><a href="/__clear">Verlauf löschen</a><button type="button" id="s-reset">Zurücksetzen</button><button type="button" class="pri" id="s-close">Fertig</button></div></div></div>
-<script>(function(){var K="hhh_set",$=function(i){return document.getElementById(i)};function ld(){try{return JSON.parse(localStorage.getItem(K)||"{}")}catch(e){return{}}}function sv(s){try{localStorage.setItem(K,JSON.stringify(s))}catch(e){}}function ui(){var s=ld();$("s-theme").value=s.theme||"auto";$("s-shapes").checked=s.shapes!==false;$("s-colors").checked=s.colors!==false;$("s-anim").checked=s.anim!==false;$("s-dens").value=String(s.density||1);}function go(){sv({theme:$("s-theme").value,shapes:$("s-shapes").checked,colors:$("s-colors").checked,anim:$("s-anim").checked,density:Number($("s-dens").value)});if(window.hhhBg)window.hhhBg();}["s-theme","s-shapes","s-colors","s-anim","s-dens"].forEach(function(i){$(i).addEventListener("change",go)});$("sg").onclick=function(){ui();$("sp").hidden=false;};$("s-close").onclick=function(){$("sp").hidden=true;};$("sp").addEventListener("click",function(e){if(e.target===$("sp"))$("sp").hidden=true;});$("s-reset").onclick=function(){try{localStorage.removeItem(K)}catch(e){}ui();if(window.hhhBg)window.hhhBg();};document.addEventListener("keydown",function(e){if(e.key==="Escape")$("sp").hidden=true;});})();<\/script>
+<button id="sg" type="button" title="Einstellungen" aria-label="Einstellungen">⚙</button><div id="sp" hidden><div class="box"><div class="snav"><h2>Einstellungen</h2><button type="button" data-t="allg" class="on">Allgemein</button><button type="button" data-t="suche">Suche</button><button type="button" data-t="design">Darstellung</button><button type="button" data-t="priv">Datenschutz</button><button type="button" data-t="daten">Daten</button><button type="button" id="s-close" style="margin-top:auto">Schließen</button></div><div class="scont"><section id="t-allg" class="on"><h3>Allgemein</h3><label><span>Beim Start<small>Was beim Öffnen des Hubs passiert</small></span><select id="s-start"><option value="resume">Letzte Seite fortsetzen</option><option value="home">Startseite zeigen</option></select></label><label><span>Verlauf speichern<small>„Zuletzt besucht“ auf der Startseite</small></span><input type="checkbox" id="s-hist"></label><label><span>Sprache der Webseiten<small>Wird an Webseiten gemeldet</small></span><select id="s-lang"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="de-DE">Deutsch</option><option value="fr-FR">Français</option><option value="es-ES">Español</option><option value="it-IT">Italiano</option><option value="pt-BR">Português (Brasil)</option><option value="nl-NL">Nederlands</option><option value="pl-PL">Polski</option><option value="tr-TR">Türkçe</option></select></label></section><section id="t-suche"><h3>Suche</h3><label><span>Suchmaschine<small>Google und Bing sperren Proxys manchmal mit Bot-Prüfungen</small></span><select id="s-se"><option value="ddg">DuckDuckGo</option><option value="google">Google</option><option value="bing">Bing</option><option value="brave">Brave Search</option><option value="startpage">Startpage</option><option value="ecosia">Ecosia</option></select></label></section><section id="t-design"><h3>Darstellung</h3><label><span>Design<small>Hell, dunkel oder wie das Gerät</small></span><select id="s-theme"><option value="auto">Automatisch</option><option value="light">Hell</option><option value="dark">Dunkel</option></select></label><label><span>Seitenzoom<small>Größe der geöffneten Webseiten</small></span><select id="s-zoom"><option value="75">75 %</option><option value="90">90 %</option><option value="100">100 %</option><option value="110">110 %</option><option value="125">125 %</option><option value="150">150 %</option><option value="175">175 %</option></select></label><label><span>Hintergrundformen<small>Schwebende Formen auf der Startseite</small></span><input type="checkbox" id="s-shapes"></label><label><span>Bunte Farben<small>Aus = Formen in Grau</small></span><input type="checkbox" id="s-colors"></label><label><span>Animationen<small>Formen bewegen sich</small></span><input type="checkbox" id="s-anim"></label><label><span>Menge der Formen<small></small></span><select id="s-density"><option value="0.5">Wenig</option><option value="1">Normal</option><option value="1.7">Viel</option></select></label></section><section id="t-priv"><h3>Datenschutz</h3><label><span>Werbung &amp; Tracker blockieren<small>Bekannte Tracking-Server werden gar nicht erst geladen</small></span><input type="checkbox" id="s-trk"></label><label><span>Tracking-Parameter entfernen<small>z. B. utm_, fbclid, gclid aus Adressen</small></span><input type="checkbox" id="s-params"></label><label><span>WebRTC erlauben<small>Aus = die echte IP-Adresse bleibt verborgen (Videochats gehen dann nicht)</small></span><input type="checkbox" id="s-rtc"></label><label><span>JavaScript auf Webseiten<small>Aus = sicherer, aber viele Seiten und Spiele funktionieren dann nicht</small></span><input type="checkbox" id="s-js"></label></section><section id="t-daten"><h3>Daten</h3><div class="row"><span>Verlauf<small>Die Liste „Zuletzt besucht“</small></span><span class="act"><a href="/__clear">Löschen</a></span></div><div class="row"><span>Cookies &amp; Websitedaten<small>Meldet dich auf allen Webseiten ab</small></span><span class="act"><button type="button" id="s-wipe">Löschen</button></span></div><div class="row"><span>Alle Einstellungen<small>Zurück auf Standard</small></span><span class="act"><button type="button" id="s-reset">Zurücksetzen</button></span></div></section></div></div></div>
+<script>(function(){
+var K="hhh_set",$=function(i){return document.getElementById(i)};
+var D={start:"resume",hist:true,lang:"en-US",se:"ddg",theme:"auto",zoom:100,shapes:true,colors:true,anim:true,density:1,trk:true,params:true,rtc:false,js:true};
+var SEL=["start","lang","se","theme","zoom","density"],CHK=["hist","shapes","colors","anim","trk","params","rtc","js"];
+function ld(){var s={};try{s=JSON.parse(localStorage.getItem(K)||"{}")}catch(e){}var o={};for(var k in D)o[k]=s[k]===undefined?D[k]:s[k];return o;}
+function ck(o){var c={se:o.se,start:o.start,lang:o.lang,zoom:o.zoom};if(!o.hist)c.hist=false;if(!o.trk)c.trk=false;if(!o.params)c.params=false;if(o.rtc)c.rtc=true;if(!o.js)c.js=false;
+document.cookie="hhh_cfg="+encodeURIComponent(JSON.stringify(c))+"; Path=/; Max-Age=31536000; SameSite=Lax"+(location.protocol==="https:"?"; Secure":"");}
+function ui(){var o=ld();SEL.forEach(function(k){$("s-"+k).value=String(o[k])});CHK.forEach(function(k){$("s-"+k).checked=!!o[k]});}
+function go(){var o={};SEL.forEach(function(k){var v=$("s-"+k).value;o[k]=(k==="zoom"||k==="density")?Number(v):v});CHK.forEach(function(k){o[k]=$("s-"+k).checked});
+try{localStorage.setItem(K,JSON.stringify(o))}catch(e){}ck(o);if(window.hhhBg)window.hhhBg();}
+function tab(n){[].forEach.call(document.querySelectorAll("#sp .snav button[data-t]"),function(b){b.className=b.getAttribute("data-t")===n?"on":""});
+[].forEach.call(document.querySelectorAll("#sp section"),function(s){s.className=s.id==="t-"+n?"on":""});}
+SEL.concat(CHK).forEach(function(k){$("s-"+k).addEventListener("change",go)});
+[].forEach.call(document.querySelectorAll("#sp .snav button[data-t]"),function(b){b.onclick=function(){tab(b.getAttribute("data-t"))}});
+$("sg").onclick=function(){ui();tab("allg");$("sp").hidden=false;};
+$("s-close").onclick=function(){$("sp").hidden=true;};
+$("sp").addEventListener("click",function(e){if(e.target===$("sp"))$("sp").hidden=true;});
+document.addEventListener("keydown",function(e){if(e.key==="Escape")$("sp").hidden=true;});
+$("s-reset").onclick=function(){if(!confirm("Alle Einstellungen zurücksetzen?"))return;try{localStorage.removeItem(K)}catch(e){}document.cookie="hhh_cfg=; Path=/; Max-Age=0";ui();if(window.hhhBg)window.hhhBg();};
+$("s-wipe").onclick=function(){if(!confirm("Alle Cookies und Websitedaten löschen? Du wirst auf allen Webseiten abgemeldet."))return;
+fetch("/__wipe",{method:"POST"}).catch(function(){}).then(function(){var p=String.fromCharCode(1),i,k;
+[localStorage,sessionStorage].forEach(function(st){for(i=st.length-1;i>=0;i--){k=st.key(i);if(k&&k.indexOf(p)===0)st.removeItem(k);}});
+$("s-wipe").textContent="Gelöscht ✓";setTimeout(function(){$("s-wipe").textContent="Löschen"},1800);});};
+})();<\/script>
 </main></body></html>`;
 }
 // banner.json neben server.js: {"enabled":true,"type":"info|warn|alert","title":"","text":"","link":"","linkText":""} oder eine Liste davon
@@ -1299,6 +1364,7 @@ const server = http.createServer(async (req, res) => {
   }
   const reqUrl = new URL(req.url, "http://localhost");
   const cookies = parseCookies(req.headers.cookie);
+  const cfg = readCfg(cookies.hhh_cfg);
 
   if (reqUrl.pathname === "/favicon.ico") {
     res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
@@ -1378,6 +1444,12 @@ setTimeout(function(){p("(10 s um)")},10000);
     } catch (e) { done("FEHLER: " + e.message); }
     return;
   }
+  if (reqUrl.pathname === "/__wipe" && req.method === "POST") {
+    const ws = SESSIONS.get(cookies.hhh_sid);
+    if (ws) { ws.jar = []; ws.nav.clear(); }
+    res.writeHead(204, { "cache-control": "no-store" });
+    return res.end();
+  }
   if (reqUrl.pathname === "/__clear") {
     res.writeHead(302, { location: "/__hub", "cache-control": "no-store", "set-cookie": [cookieStr(req, "hhh_h", "", 0)] });
     return res.end();
@@ -1390,7 +1462,7 @@ setTimeout(function(){p("(10 s um)")},10000);
       }
       let qv = reqUrl.searchParams.get("q");
       if (req.method === "POST") qv = new URLSearchParams((await readBody(req, 65536)).toString()).get("q");
-      const resolved = resolveQuery(qv);
+      const resolved = resolveQuery(qv, cfg.se);
       if (!resolved) throw new Error("Bitte eine Adresse. (Ganzer Link)");
       res.writeHead(302, { location: proxify(normalizeInput(resolved).href), "cache-control": "no-store" });
       return res.end();
@@ -1425,7 +1497,7 @@ setTimeout(function(){p("(10 s um)")},10000);
   if (!m) {
     if (reqUrl.pathname === "/") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      return res.end(INDEX_RESUME.replace("<!--BANNER-->", () => bannerHtml()).replace("<!--HISTORY-->", () => histHtml(cookies.hhh_h)));
+      return res.end((cfg.start === "home" ? INDEX_HUB : INDEX_RESUME).replace("<!--BANNER-->", () => bannerHtml()).replace("<!--HISTORY-->", () => histHtml(cookies.hhh_h)));
     }
     return fallback(req, res, cookies);
   }
@@ -1472,7 +1544,7 @@ setTimeout(function(){p("(10 s um)")},10000);
     if (isWorker) target.searchParams.delete("__hhhw");
 
     // Werbe-/Tracking-Server: sofort blockieren (schneller, privater)
-    if (isTracker(target.hostname)) {
+    if (cfg.trk !== false && isTracker(target.hostname)) {
       if (req.headers["sec-fetch-dest"] === "script") {
       const stub = "/* hhh: blocked */\n";
       res.writeHead(200, withCookies({ "x-hhh-blocked": "tracker", "content-type": "application/javascript; charset=utf-8", "cache-control": "no-store", "content-length": Buffer.byteLength(stub) }));
@@ -1481,7 +1553,7 @@ setTimeout(function(){p("(10 s um)")},10000);
     res.writeHead(403, withCookies({ "x-hhh-blocked": "tracker", "content-length": "0" }));
       return res.end();
     }
-    stripTracking(target);
+    if (cfg.params !== false) stripTracking(target);
     await assertPublicHost(target.hostname);
 
     const dest = req.headers["sec-fetch-dest"];
@@ -1501,7 +1573,7 @@ setTimeout(function(){p("(10 s um)")},10000);
     const headers = {
       "user-agent": uaFor(target.hostname, req),
       accept: req.headers.accept || "*/*",
-      "accept-language": ACCEPT_LANG,
+      "accept-language": cfg.lang ? cfg.lang + "," + cfg.lang.split("-")[0] + ";q=0.9" : ACCEPT_LANG,
       referer: outgoingReferer(req, target, cookies),
       dnt: "1",
       "sec-gpc": "1",
@@ -1562,7 +1634,7 @@ setTimeout(function(){p("(10 s um)")},10000);
     upstream.headers.forEach((v, k) => {
       if (!(k in out) && !DROP_RES.test(k)) out[k] = v;
     });
-    if (NO_JS) out["content-security-policy"] = "script-src 'none'; object-src 'none'";
+    if (NO_JS || cfg.js === false) out["content-security-policy"] = "script-src 'none'; object-src 'none'";
 
     if (isHtml || isCss || isWorkerJs) {
       const buf = Buffer.from(await timeoutAfter(TEXT_BODY_TIMEOUT_MS, upstream.arrayBuffer()));
@@ -1571,14 +1643,14 @@ setTimeout(function(){p("(10 s um)")},10000);
       if (isHtml) {
         const topLevel = !["iframe", "frame", "embed", "object"].includes(dest);
         const text = decodeBuf(buf, type);
-        payload = Buffer.from(rewriteHtml(text, target.href, topLevel, cookieHeader(sess, target, true)));
+        payload = Buffer.from(rewriteHtml(text, target.href, topLevel, cookieHeader(sess, target, true), cfg));
         out["content-type"] = "text/html; charset=utf-8";
         out["cache-control"] = "no-store";
         delete out.etag;
         delete out["last-modified"];
         if (topLevel && isNav) {
           setCookies.push(cookieStr(req, "hhh_t", encodeURIComponent(target.origin), null));
-          if (req.method === "GET" && upstream.status < 400) {
+          if (req.method === "GET" && upstream.status < 400 && cfg.hist !== false) {
             const tm = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(text);
             const title = tm ? decodeEntities(tm[1]).replace(/\s+/g, " ").trim() : "";
             const h = new URL(target.href);
