@@ -1,4 +1,6 @@
-// Huss Huss Hub – Web-Proxy v9 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v10 · Node.js 18+, keine Abhängigkeiten.
+// Neu in v10: Spiele-Fix (Skripte sehen die echte Adresse, nötig für Domain-Prüfungen wie bei CrazyGames), Werbe-SDK-Adressprüfung (IMA),
+//   Fehlerdiagnose: bei fehlgeschlagenen Skripten zeigt die Konsole den HTTP-Status.
 // Neu in v9: richtige Einstellungen (⚙ auf der Startseite): Start, Verlauf, Sprache, Suchmaschine, Design, Seitenzoom,
 //   Tracker/Tracking-Parameter, WebRTC, JavaScript, Cookies & Websitedaten löschen.
 // Start: node server.js  →  http://localhost:3000
@@ -188,6 +190,12 @@ const SEARCH = {
   ecosia: "https://www.ecosia.org/search?q=",
 };
 // Einstellungen aus dem Cookie hhh_cfg (setzt das Einstellungsmenü); nur bekannte Werte werden übernommen
+// Adress-Tarnung: Skripte bestimmter Seiten sehen location.hostname/host/origin/href der ECHTEN Seite statt der Proxy-Adresse
+// (Spiele prüfen oft "läuft das auf crazygames.com?"). Einstellung fix: "games" (Standard), "all", "off".
+const FIX_HOSTS = /(^|\.)(crazygames\.com|poki\.com|poki-gdn\.com|gamedistribution\.com|y8\.com|kongregate\.com|armorgames\.com|miniclip\.com|newgrounds\.com|ngfiles\.com|itch\.io|itch\.zone|gamemonetize\.com|coolmathgames\.com|silvergames\.com|kiz10\.com|addictinggames\.com)$/i;
+const locFix = (host, cfg) => (cfg.fix === "off" ? false : cfg.fix === "all" ? true : FIX_HOSTS.test(host));
+const LOC_RE = /(?<![\w$.])(?:(?:window|self|globalThis|document)\s*\.\s*)?location\s*\.\s*(hostname|host|origin|href)\b(?!\s*(?:=(?!=)|\+=))/g;
+const fixLoc = (js) => (js.indexOf("location") < 0 ? js : js.replace(LOC_RE, "(globalThis.__hhhLoc||location).$1"));
 function readCfg(raw) {
   let j = {};
   try { j = JSON.parse(decodeURIComponent(raw || "")) || {}; } catch {}
@@ -199,6 +207,7 @@ function readCfg(raw) {
   if (j.params === false) o.params = false;
   if (typeof j.rtc === "boolean") o.rtc = j.rtc;
   if (j.js === false) o.js = false;
+  if (j.fix === "all" || j.fix === "off") o.fix = j.fix;
   const z = Number(j.zoom);
   if (z >= 50 && z <= 200) o.zoom = Math.round(z);
   if (typeof j.lang === "string" && /^[a-z]{2}(-[A-Za-z]{2})?$/.test(j.lang)) o.lang = j.lang;
@@ -319,6 +328,12 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
   var RAWFETCH = window.fetch ? window.fetch.bind(window) : null; // unverändertes fetch (für /__cookie)
   window.__hhhOrigin = REAL.origin;
   window.__hhhURL = B;
+  try {
+    window.__hhhLoc = {
+      hostname: REAL.hostname, host: REAL.host, origin: REAL.origin,
+      get href() { var m = /^\/p\/(https?)\/([^\/?#]+)(.*)$/.exec(location.pathname + location.search); return (m ? m[1] + "://" + m[2] + m[3] : REAL.origin + location.pathname + location.search) + location.hash; },
+    };
+  } catch (e) {}
 
   if (isTop) {
     try { window.name = "__hhh:" + REAL.origin; } catch (e) {}
@@ -434,6 +449,20 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
       if (T.__hhhLive) T.__hhhLive(e);
     } catch (x) {}
   }
+  // Diagnose: schlägt ein Skript/Stylesheet fehl, wird es einmal erneut abgefragt und der HTTP-Status in der Konsole gezeigt
+  var PROBES = 0;
+  function probe(t) {
+    try {
+      if (!RAWFETCH || PROBES >= 12 || !/^(SCRIPT|LINK)$/.test(t.tagName)) return;
+      var u = t.src || t.href;
+      if (!u) return;
+      PROBES++;
+      RAWFETCH(px(u), { credentials: "same-origin" }).then(
+        function (r) { rep("warn", ["→ Server antwortet mit HTTP " + r.status + (r.headers.get("x-hhh-blocked") ? " (vom Proxy blockiert)" : "") + " für " + real(u)]); },
+        function (x) { rep("warn", ["→ Netzwerkfehler beim erneuten Abruf: " + real(u) + " – " + x]); }
+      );
+    } catch (x) {}
+  }
   ["error", "warn"].forEach(function (m) {
     var o = console[m];
     if (!o) return;
@@ -445,7 +474,7 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
   window.addEventListener("error", function (e) {
     try {
       var t = e.target;
-      if (t && t !== window && t.tagName) rep("error", ["Laden fehlgeschlagen: <" + t.tagName.toLowerCase() + "> " + real(t.src || t.href || "")], true);
+      if (t && t !== window && t.tagName) { rep("error", ["Laden fehlgeschlagen: <" + t.tagName.toLowerCase() + "> " + real(t.src || t.href || "")], true); probe(t); }
       else rep("error", [(e.message || "Fehler") + (e.filename ? " (" + real(e.filename) + ":" + e.lineno + ")" : "")], true);
     } catch (x) {}
   }, true);
@@ -696,6 +725,22 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
       enumerable: d.enumerable,
     });
   });
+  // Werbe-SDKs (Google IMA) prüfen, ob ihr Skript von einer Google-Adresse kommt: also die echte Adresse zeigen
+  try {
+    var ssd = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src");
+    if (ssd && ssd.get) {
+      Object.defineProperty(HTMLScriptElement.prototype, "src", {
+        get: function () { try { return real(ssd.get.call(this)); } catch (e) { return ssd.get.call(this); } },
+        set: ssd.set, configurable: true, enumerable: ssd.enumerable,
+      });
+    }
+    var oga = Element.prototype.getAttribute;
+    Element.prototype.getAttribute = function (n) {
+      var v = oga.apply(this, arguments);
+      try { if (v && this.tagName === "SCRIPT" && String(n).toLowerCase() === "src") { var r = unpx(v); if (r) return r; } } catch (e) {}
+      return v;
+    };
+  } catch (e) {}
   var ds = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "srcset");
   if (ds && ds.set) {
     Object.defineProperty(HTMLImageElement.prototype, "srcset", {
@@ -976,6 +1021,7 @@ function rewriteHtml(html, base, topLevel, ck, o) {
   o = o || {};
   const NO_JS = process.env.NO_JS === "1" || o.js === false;
   const ALLOW_WEBRTC = o.rtc != null ? o.rtc : process.env.ALLOW_WEBRTC === "1";
+  const FIXLOC = !NO_JS && locFix(new URL(base).hostname, o);
   if (NO_JS) {
     html = html
       .replace(/<script(?:\s[^>]*)?>[\s\S]*?<\/script\s*>/gi, "")
@@ -1040,7 +1086,7 @@ function rewriteHtml(html, base, topLevel, ck, o) {
     html = bodyRe.test(html) ? html.replace(bodyRe, (m) => m + pill) : html + pill;
   }
 
-  return html.replace(new RegExp(`${PH_O}(\\d+)${PH_C}`, "g"), (m, i) => bodies[i]);
+  return html.replace(new RegExp(`${PH_O}(\\d+)${PH_C}`, "g"), (m, i) => (FIXLOC ? fixLoc(bodies[i]) : bodies[i]));
 }
 
 function decodeBuf(buf, type) {
@@ -1143,13 +1189,13 @@ button:hover{opacity:.85}
 </form>
 <!--HISTORY-->
 <div class="meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
-<button id="sg" type="button" title="Einstellungen" aria-label="Einstellungen">⚙</button><div id="sp" hidden><div class="box"><div class="snav"><h2>Einstellungen</h2><button type="button" data-t="allg" class="on">Allgemein</button><button type="button" data-t="suche">Suche</button><button type="button" data-t="design">Darstellung</button><button type="button" data-t="priv">Datenschutz</button><button type="button" data-t="daten">Daten</button><button type="button" id="s-close" style="margin-top:auto">Schließen</button></div><div class="scont"><section id="t-allg" class="on"><h3>Allgemein</h3><label><span>Beim Start<small>Was beim Öffnen des Hubs passiert</small></span><select id="s-start"><option value="resume">Letzte Seite fortsetzen</option><option value="home">Startseite zeigen</option></select></label><label><span>Verlauf speichern<small>„Zuletzt besucht“ auf der Startseite</small></span><input type="checkbox" id="s-hist"></label><label><span>Sprache der Webseiten<small>Wird an Webseiten gemeldet</small></span><select id="s-lang"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="de-DE">Deutsch</option><option value="fr-FR">Français</option><option value="es-ES">Español</option><option value="it-IT">Italiano</option><option value="pt-BR">Português (Brasil)</option><option value="nl-NL">Nederlands</option><option value="pl-PL">Polski</option><option value="tr-TR">Türkçe</option></select></label></section><section id="t-suche"><h3>Suche</h3><label><span>Suchmaschine<small>Google und Bing sperren Proxys manchmal mit Bot-Prüfungen</small></span><select id="s-se"><option value="ddg">DuckDuckGo</option><option value="google">Google</option><option value="bing">Bing</option><option value="brave">Brave Search</option><option value="startpage">Startpage</option><option value="ecosia">Ecosia</option></select></label></section><section id="t-design"><h3>Darstellung</h3><label><span>Design<small>Hell, dunkel oder wie das Gerät</small></span><select id="s-theme"><option value="auto">Automatisch</option><option value="light">Hell</option><option value="dark">Dunkel</option></select></label><label><span>Seitenzoom<small>Größe der geöffneten Webseiten</small></span><select id="s-zoom"><option value="75">75 %</option><option value="90">90 %</option><option value="100">100 %</option><option value="110">110 %</option><option value="125">125 %</option><option value="150">150 %</option><option value="175">175 %</option></select></label><label><span>Hintergrundformen<small>Schwebende Formen auf der Startseite</small></span><input type="checkbox" id="s-shapes"></label><label><span>Bunte Farben<small>Aus = Formen in Grau</small></span><input type="checkbox" id="s-colors"></label><label><span>Animationen<small>Formen bewegen sich</small></span><input type="checkbox" id="s-anim"></label><label><span>Menge der Formen<small></small></span><select id="s-density"><option value="0.5">Wenig</option><option value="1">Normal</option><option value="1.7">Viel</option></select></label></section><section id="t-priv"><h3>Datenschutz</h3><label><span>Werbung &amp; Tracker blockieren<small>Bekannte Tracking-Server werden gar nicht erst geladen</small></span><input type="checkbox" id="s-trk"></label><label><span>Tracking-Parameter entfernen<small>z. B. utm_, fbclid, gclid aus Adressen</small></span><input type="checkbox" id="s-params"></label><label><span>WebRTC erlauben<small>Aus = die echte IP-Adresse bleibt verborgen (Videochats gehen dann nicht)</small></span><input type="checkbox" id="s-rtc"></label><label><span>JavaScript auf Webseiten<small>Aus = sicherer, aber viele Seiten und Spiele funktionieren dann nicht</small></span><input type="checkbox" id="s-js"></label></section><section id="t-daten"><h3>Daten</h3><div class="row"><span>Verlauf<small>Die Liste „Zuletzt besucht“</small></span><span class="act"><a href="/__clear">Löschen</a></span></div><div class="row"><span>Cookies &amp; Websitedaten<small>Meldet dich auf allen Webseiten ab</small></span><span class="act"><button type="button" id="s-wipe">Löschen</button></span></div><div class="row"><span>Alle Einstellungen<small>Zurück auf Standard</small></span><span class="act"><button type="button" id="s-reset">Zurücksetzen</button></span></div></section></div></div></div>
+<button id="sg" type="button" title="Einstellungen" aria-label="Einstellungen">⚙</button><div id="sp" hidden><div class="box"><div class="snav"><h2>Einstellungen</h2><button type="button" data-t="allg" class="on">Allgemein</button><button type="button" data-t="suche">Suche</button><button type="button" data-t="design">Darstellung</button><button type="button" data-t="priv">Datenschutz</button><button type="button" data-t="daten">Daten</button><button type="button" id="s-close" style="margin-top:auto">Schließen</button></div><div class="scont"><section id="t-allg" class="on"><h3>Allgemein</h3><label><span>Beim Start<small>Was beim Öffnen des Hubs passiert</small></span><select id="s-start"><option value="resume">Letzte Seite fortsetzen</option><option value="home">Startseite zeigen</option></select></label><label><span>Verlauf speichern<small>„Zuletzt besucht“ auf der Startseite</small></span><input type="checkbox" id="s-hist"></label><label><span>Sprache der Webseiten<small>Wird an Webseiten gemeldet</small></span><select id="s-lang"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="de-DE">Deutsch</option><option value="fr-FR">Français</option><option value="es-ES">Español</option><option value="it-IT">Italiano</option><option value="pt-BR">Português (Brasil)</option><option value="nl-NL">Nederlands</option><option value="pl-PL">Polski</option><option value="tr-TR">Türkçe</option></select></label></section><section id="t-suche"><h3>Suche</h3><label><span>Suchmaschine<small>Google und Bing sperren Proxys manchmal mit Bot-Prüfungen</small></span><select id="s-se"><option value="ddg">DuckDuckGo</option><option value="google">Google</option><option value="bing">Bing</option><option value="brave">Brave Search</option><option value="startpage">Startpage</option><option value="ecosia">Ecosia</option></select></label></section><section id="t-design"><h3>Darstellung</h3><label><span>Design<small>Hell, dunkel oder wie das Gerät</small></span><select id="s-theme"><option value="auto">Automatisch</option><option value="light">Hell</option><option value="dark">Dunkel</option></select></label><label><span>Seitenzoom<small>Größe der geöffneten Webseiten</small></span><select id="s-zoom"><option value="75">75 %</option><option value="90">90 %</option><option value="100">100 %</option><option value="110">110 %</option><option value="125">125 %</option><option value="150">150 %</option><option value="175">175 %</option></select></label><label><span>Hintergrundformen<small>Schwebende Formen auf der Startseite</small></span><input type="checkbox" id="s-shapes"></label><label><span>Bunte Farben<small>Aus = Formen in Grau</small></span><input type="checkbox" id="s-colors"></label><label><span>Animationen<small>Formen bewegen sich</small></span><input type="checkbox" id="s-anim"></label><label><span>Menge der Formen<small></small></span><select id="s-density"><option value="0.5">Wenig</option><option value="1">Normal</option><option value="1.7">Viel</option></select></label></section><section id="t-priv"><h3>Datenschutz</h3><label><span>Werbung &amp; Tracker blockieren<small>Bekannte Tracking-Server werden gar nicht erst geladen</small></span><input type="checkbox" id="s-trk"></label><label><span>Tracking-Parameter entfernen<small>z. B. utm_, fbclid, gclid aus Adressen</small></span><input type="checkbox" id="s-params"></label><label><span>WebRTC erlauben<small>Aus = die echte IP-Adresse bleibt verborgen (Videochats gehen dann nicht)</small></span><input type="checkbox" id="s-rtc"></label><label><span>JavaScript auf Webseiten<small>Aus = sicherer, aber viele Seiten und Spiele funktionieren dann nicht</small></span><input type="checkbox" id="s-js"></label><label><span>Adress-Tarnung in Skripten<small>Skripte sehen die echte Adresse statt der Proxy-Adresse (nötig für Spiele mit Domain-Prüfung)</small></span><select id="s-fix"><option value="games">Nur Spieleseiten</option><option value="all">Alle Seiten</option><option value="off">Aus</option></select></label></section><section id="t-daten"><h3>Daten</h3><div class="row"><span>Verlauf<small>Die Liste „Zuletzt besucht“</small></span><span class="act"><a href="/__clear">Löschen</a></span></div><div class="row"><span>Cookies &amp; Websitedaten<small>Meldet dich auf allen Webseiten ab</small></span><span class="act"><button type="button" id="s-wipe">Löschen</button></span></div><div class="row"><span>Alle Einstellungen<small>Zurück auf Standard</small></span><span class="act"><button type="button" id="s-reset">Zurücksetzen</button></span></div></section></div></div></div>
 <script>(function(){
 var K="hhh_set",$=function(i){return document.getElementById(i)};
-var D={start:"resume",hist:true,lang:"en-US",se:"ddg",theme:"auto",zoom:100,shapes:true,colors:true,anim:true,density:1,trk:true,params:true,rtc:false,js:true};
-var SEL=["start","lang","se","theme","zoom","density"],CHK=["hist","shapes","colors","anim","trk","params","rtc","js"];
+var D={start:"resume",hist:true,lang:"en-US",se:"ddg",theme:"auto",zoom:100,shapes:true,colors:true,anim:true,density:1,trk:true,params:true,rtc:false,js:true,fix:"games"};
+var SEL=["start","lang","se","theme","zoom","density","fix"],CHK=["hist","shapes","colors","anim","trk","params","rtc","js"];
 function ld(){var s={};try{s=JSON.parse(localStorage.getItem(K)||"{}")}catch(e){}var o={};for(var k in D)o[k]=s[k]===undefined?D[k]:s[k];return o;}
-function ck(o){var c={se:o.se,start:o.start,lang:o.lang,zoom:o.zoom};if(!o.hist)c.hist=false;if(!o.trk)c.trk=false;if(!o.params)c.params=false;if(o.rtc)c.rtc=true;if(!o.js)c.js=false;
+function ck(o){var c={se:o.se,start:o.start,lang:o.lang,zoom:o.zoom,fix:o.fix};if(!o.hist)c.hist=false;if(!o.trk)c.trk=false;if(!o.params)c.params=false;if(o.rtc)c.rtc=true;if(!o.js)c.js=false;
 document.cookie="hhh_cfg="+encodeURIComponent(JSON.stringify(c))+"; Path=/; Max-Age=31536000; SameSite=Lax"+(location.protocol==="https:"?"; Secure":"");}
 function ui(){var o=ld();SEL.forEach(function(k){$("s-"+k).value=String(o[k])});CHK.forEach(function(k){$("s-"+k).checked=!!o[k]});}
 function go(){var o={};SEL.forEach(function(k){var v=$("s-"+k).value;o[k]=(k==="zoom"||k==="density")?Number(v):v});CHK.forEach(function(k){o[k]=$("s-"+k).checked});
@@ -1636,7 +1682,8 @@ setTimeout(function(){p("(10 s um)")},10000);
     });
     if (NO_JS || cfg.js === false) out["content-security-policy"] = "script-src 'none'; object-src 'none'";
 
-    if (isHtml || isCss || isWorkerJs) {
+    const isFixJs = !isWorkerJs && upstream.status === 200 && req.method === "GET" && !NO_JS && cfg.js !== false && /javascript|ecmascript/i.test(type) && locFix(target.hostname, cfg);
+    if (isHtml || isCss || isWorkerJs || isFixJs) {
       const buf = Buffer.from(await timeoutAfter(TEXT_BODY_TIMEOUT_MS, upstream.arrayBuffer()));
       if (buf.length > MAX_TEXT_BYTES) throw new Error("Seite zu groß.");
       let payload;
@@ -1662,12 +1709,13 @@ setTimeout(function(){p("(10 s um)")},10000);
         payload = Buffer.from(rewriteCss(decodeBuf(buf, type), target.href));
         out["content-type"] = "text/css; charset=utf-8";
       } else {
-        payload = Buffer.from(workerPrelude(target.href) + decodeBuf(buf, type));
+        payload = Buffer.from(isWorkerJs ? workerPrelude(target.href) + decodeBuf(buf, type) : fixLoc(decodeBuf(buf, type)));
         out["content-type"] = "application/javascript; charset=utf-8";
         out["cache-control"] = "no-store";
         delete out.etag;
         delete out["last-modified"];
       }
+      if (isFixJs) { if (upstream.headers.get("cache-control")) out["cache-control"] = upstream.headers.get("cache-control"); else delete out["cache-control"]; }
       return await sendBuf(req, res, upstream.status, withCookies(out), payload);
     }
 
