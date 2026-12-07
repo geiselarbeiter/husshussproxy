@@ -1,4 +1,5 @@
-// Huss Huss Hub – Web-Proxy v7 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v8 · Node.js 18+, keine Abhängigkeiten.
+// Neu in v8: bunte Hintergrundformen + Einstellungsmenü (⚙) auf der Startseite (Design, Formen, Farben, Animation, Menge).
 // Start: node server.js  →  http://localhost:3000
 //
 // Neu in v6:
@@ -1022,6 +1023,8 @@ function decodeBuf(buf, type) {
 const BASE_CSS = `
 :root{color-scheme:light dark;--bg:#f3f3f3;--fg:#1a1a1a;--mut:#6d6d6d;--line:#cdcdcd;--card:#fff;--btn:#1a1a1a;--btnfg:#f3f3f3}
 @media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#e8e8e8;--mut:#8c8c8c;--line:#3a3a3a;--card:#1e1e1e;--btn:#e8e8e8;--btnfg:#161616}}
+:root[data-theme=light]{color-scheme:light;--bg:#f3f3f3;--fg:#1a1a1a;--mut:#6d6d6d;--line:#cdcdcd;--card:#fff;--btn:#1a1a1a;--btnfg:#f3f3f3}
+:root[data-theme=dark]{color-scheme:dark;--bg:#161616;--fg:#e8e8e8;--mut:#8c8c8c;--line:#3a3a3a;--card:#1e1e1e;--btn:#e8e8e8;--btnfg:#161616}
 *{box-sizing:border-box;border-radius:0}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);
 font:15px/1.55 system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
@@ -1037,10 +1040,14 @@ main{position:relative;z-index:1}
 .bg .x{border:0;background:var(--fg);clip-path:polygon(35% 0,65% 0,65% 35%,100% 35%,100% 65%,65% 65%,65% 100%,35% 100%,35% 65%,0 65%,0 35%,35% 35%)}
 @keyframes hhhf{0%{transform:translate(0,0) rotate(0) scale(1)}50%{transform:translate(var(--dx),var(--dy)) rotate(calc(var(--r)*.5)) scale(1.18)}100%{transform:translate(calc(var(--dx)*-.7),calc(var(--dy)*.6)) rotate(var(--r)) scale(.85)}}
 @media (prefers-reduced-motion:reduce){.bg .s{animation:none}}
+.bg .s{border-color:var(--c,var(--fg))}
+.bg .f{background:var(--c,var(--fg));border-color:transparent}
+.bg .t,.bg .d,.bg .x{background:var(--c,var(--fg))}
+html[data-anim=off] .bg .s{animation:none}
 `;
 
 // Zufällig floatende Formen im Hintergrund (jedes Laden anders)
-const BG = `<div class="bg" aria-hidden="true"></div><script>(function(){var c=document.querySelector(".bg");if(!c)return;var T=["c","c f","r","r f","t","d","x"],n=Math.min(30,Math.round(innerWidth*innerHeight/38000)+10);for(var i=0;i<n;i++){var e=document.createElement("i"),s=16+Math.random()*80,y=e.style;e.className="s "+T[Math.random()*T.length|0];y.left=Math.random()*100+"%";y.top=Math.random()*100+"%";y.width=y.height=s+"px";y.setProperty("--dx",(Math.random()*220-110)+"px");y.setProperty("--dy",(Math.random()*220-110)+"px");y.setProperty("--r",(Math.random()*360-180)+"deg");y.setProperty("--o",(.05+Math.random()*.1).toFixed(2));y.animationDuration=(16+Math.random()*26)+"s";y.animationDelay=(-Math.random()*40)+"s";c.appendChild(e);}})();<\/script>`;
+const BG = `<div class="bg" aria-hidden="true"></div><script>window.hhhBg=function(){var c=document.querySelector(".bg");if(!c)return;c.innerHTML="";var S={};try{S=JSON.parse(localStorage.getItem("hhh_set")||"{}")}catch(e){}var de=document.documentElement;if(S.theme==="light"||S.theme==="dark")de.setAttribute("data-theme",S.theme);else de.removeAttribute("data-theme");if(S.anim===false)de.setAttribute("data-anim","off");else de.removeAttribute("data-anim");if(S.shapes===false)return;var PAL=S.colors===false?null:["#ff4d4d","#ff9f1c","#ffd23f","#3ddc84","#18c8e0","#4d8dff","#a66bff","#ff5ca8"];var T=["c","c f","r","r f","t","d","x"],n=Math.round(Math.min(30,Math.round(innerWidth*innerHeight/38000)+10)*(S.density||1));for(var i=0;i<n;i++){var e=document.createElement("i"),s=16+Math.random()*80,y=e.style;e.className="s "+T[Math.random()*T.length|0];y.left=Math.random()*100+"%";y.top=Math.random()*100+"%";y.width=y.height=s+"px";y.setProperty("--dx",(Math.random()*220-110)+"px");y.setProperty("--dy",(Math.random()*220-110)+"px");y.setProperty("--r",(Math.random()*360-180)+"deg");y.setProperty("--o",(PAL ? .14+Math.random()*.2 : .05+Math.random()*.1).toFixed(2));if(PAL)y.setProperty("--c",PAL[Math.random()*PAL.length|0]);y.animationDuration=(16+Math.random()*26)+"s";y.animationDelay=(-Math.random()*40)+"s";c.appendChild(e);}};window.hhhBg();<\/script>`;
 const meta = [
   "Keine Protokolle",
   ALLOW_TRACKERS ? null : "Tracker blockiert",
@@ -1074,6 +1081,18 @@ button:hover{opacity:.85}
 .hist .row:hover{background:var(--bg)}
 .hist .row b{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hist .row span{flex:none;color:var(--mut);font-size:12.5px;white-space:nowrap}
+#sg{position:fixed;top:12px;right:12px;z-index:5;width:38px;height:38px;padding:0;border:1px solid var(--fg);background:var(--card);color:var(--fg);font-size:18px;cursor:pointer}
+#sg:hover{background:var(--bg);opacity:1}
+#sp{position:fixed;inset:0;z-index:10;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center}
+#sp[hidden]{display:none}
+#sp .box{width:min(380px,90vw);border:1px solid var(--fg);background:var(--card);padding:20px}
+#sp h2{margin:0 0 14px;font-size:12px;font-weight:600;letter-spacing:.16em;text-transform:uppercase}
+#sp label{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line);font-size:14px}
+#sp select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);padding:5px 8px}
+#sp input[type=checkbox]{flex:none;width:18px;height:18px;padding:0;accent-color:var(--fg)}
+#sp .act{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+#sp .act a,#sp .act button{padding:9px 16px;border:1px solid var(--fg);background:transparent;color:var(--fg);font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none}
+#sp .act .pri{background:var(--btn);color:var(--btnfg)}
 </style></head><body>${BG}<main>
 <h1>${NAME}</h1>
 <!--BANNER--><form action="/__go" method="post">
@@ -1082,6 +1101,8 @@ button:hover{opacity:.85}
 </form>
 <!--HISTORY-->
 <div class="meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
+<button id="sg" type="button" title="Einstellungen" aria-label="Einstellungen">⚙</button><div id="sp" hidden><div class="box"><h2>Einstellungen</h2><label>Darstellung<select id="s-theme"><option value="auto">Automatisch</option><option value="light">Hell</option><option value="dark">Dunkel</option></select></label><label>Hintergrundformen<input type="checkbox" id="s-shapes"></label><label>Bunte Farben<input type="checkbox" id="s-colors"></label><label>Animation<input type="checkbox" id="s-anim"></label><label>Menge<select id="s-dens"><option value="0.5">Wenig</option><option value="1">Normal</option><option value="1.7">Viel</option></select></label><div class="act"><a href="/__clear">Verlauf löschen</a><button type="button" id="s-reset">Zurücksetzen</button><button type="button" class="pri" id="s-close">Fertig</button></div></div></div>
+<script>(function(){var K="hhh_set",$=function(i){return document.getElementById(i)};function ld(){try{return JSON.parse(localStorage.getItem(K)||"{}")}catch(e){return{}}}function sv(s){try{localStorage.setItem(K,JSON.stringify(s))}catch(e){}}function ui(){var s=ld();$("s-theme").value=s.theme||"auto";$("s-shapes").checked=s.shapes!==false;$("s-colors").checked=s.colors!==false;$("s-anim").checked=s.anim!==false;$("s-dens").value=String(s.density||1);}function go(){sv({theme:$("s-theme").value,shapes:$("s-shapes").checked,colors:$("s-colors").checked,anim:$("s-anim").checked,density:Number($("s-dens").value)});if(window.hhhBg)window.hhhBg();}["s-theme","s-shapes","s-colors","s-anim","s-dens"].forEach(function(i){$(i).addEventListener("change",go)});$("sg").onclick=function(){ui();$("sp").hidden=false;};$("s-close").onclick=function(){$("sp").hidden=true;};$("sp").addEventListener("click",function(e){if(e.target===$("sp"))$("sp").hidden=true;});$("s-reset").onclick=function(){try{localStorage.removeItem(K)}catch(e){}ui();if(window.hhhBg)window.hhhBg();};document.addEventListener("keydown",function(e){if(e.key==="Escape")$("sp").hidden=true;});})();<\/script>
 </main></body></html>`;
 }
 // banner.json neben server.js: {"enabled":true,"type":"info|warn|alert","title":"","text":"","link":"","linkText":""} oder eine Liste davon
