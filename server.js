@@ -537,6 +537,9 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
   function rep(level, args, dup) {
     try {
       if (!T) return;
+      var now = Date.now();
+      if (now - (rep.t || 0) > 1000) { rep.t = now; rep.n = 0; }
+      if (++rep.n > 30) return; // max. 30 Meldungen/s, sonst kostet das Protokollieren selbst Bildrate
       if (dup && isTop && T.__hhhLive) return;
       var e = { t: Date.now(), l: level, f: isTop ? "" : REAL.host, a: [] };
       for (var i = 0; i < args.length; i++) {
@@ -596,15 +599,18 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
     String(s || "").split(/;\s*/).forEach(function (p) { var i = p.indexOf("="); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); });
     return o;
   }
+  var ckBusy = false, ckGen = 0;
   function ckSync() {
-    if (Date.now() - ckT < 400) return;
-    ckT = Date.now();
+    if (ckBusy || Date.now() - ckT < 1000) return;
+    ckT = Date.now(); ckBusy = true;
+    var gen = ckGen;
     try {
       var x = new XMLHttpRequest();
-      XOPEN.call(x, "GET", "/__cookie?u=" + encodeURIComponent(base()), false);
+      XOPEN.call(x, "GET", "/__cookie?u=" + encodeURIComponent(base()), true); // asynchron: blockiert nie das Bild
+      x.onload = function () { ckBusy = false; if (x.status === 200 && gen === ckGen) CK = ckParse(x.responseText); };
+      x.onerror = x.onabort = function () { ckBusy = false; };
       x.send();
-      if (x.status === 200) CK = ckParse(x.responseText);
-    } catch (e) {}
+    } catch (e) { ckBusy = false; }
   }
   String(CK0 || "").split(/;\s*/).forEach(function (p) {
     var i = p.indexOf("=");
@@ -624,6 +630,7 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
             var gone = (ma && parseInt(ma[1], 10) <= 0) || (!ma && ex && Date.parse(ex[1]) <= Date.now());
             if (gone) delete CK[name]; else CK[name] = val;
             ckT = Date.now();
+            ckGen++;
             if (RAWFETCH) {
               RAWFETCH("/__cookie", { method: "POST", body: JSON.stringify({ u: B, c: v }), keepalive: true, credentials: "same-origin", headers: { "content-type": "text/plain" } }).catch(function () {});
             }
@@ -1511,7 +1518,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(401, { "www-authenticate": `Basic realm="${NAME}"` });
     return res.end("Login nötig");
   }
-  if (limited(req)) {
+  // Nur Seitenaufrufe zählen: Spiele wie GeoFS laden hunderte Kacheln/Modelle pro Sekunde
+  const fd = req.headers["sec-fetch-dest"];
+  const docLike = fd ? fd === "document" || fd === "iframe" : /text\/html/.test(req.headers.accept || "");
+  if (docLike && limited(req)) {
     res.setHeader("retry-after", "30");
     return sendError(res, 429, "Zu viele Anfragen.", "rate");
   }
