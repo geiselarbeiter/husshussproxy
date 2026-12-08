@@ -1,4 +1,5 @@
-// Huss Huss Hub – Web-Proxy v11 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v12 · Node.js 18+, keine Abhängigkeiten.
+// Neu in v12: GeForce NOW (WebRTC für NVIDIA-Seiten automatisch erlaubt, echte Browser-Kennung auch im WebSocket).
 // Neu in v11: CrazyGames-SDK-Ersatz (sdk.crazygames.com/crazygames-sdk-v3.js wird durch eine lokale Attrappe ersetzt: Spiele starten, keine Werbung).
 // Neu in v10: Spiele-Fix (Skripte sehen die echte Adresse, nötig für Domain-Prüfungen wie bei CrazyGames), Werbe-SDK-Adressprüfung (IMA),
 //   Fehlerdiagnose: bei fehlgeschlagenen Skripten zeigt die Konsole den HTTP-Status.
@@ -53,7 +54,7 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const ACCEPT_LANG = "en-US,en;q=0.9";
 // Roblox und sein Captcha (Arkose Labs) bekommen die echte Browser-Kennung, weil das Captcha sie mit dem Gerät abgleicht
-const REAL_UA_HOSTS = /(^|\.)(roblox\.com|rbxcdn\.com|robloxlabs\.com|arkoselabs\.com|funcaptcha\.com)$/i;
+const REAL_UA_HOSTS = /(^|\.)(roblox\.com|rbxcdn\.com|robloxlabs\.com|arkoselabs\.com|funcaptcha\.com|geforcenow\.com|nvidia\.com|nvidiagrid\.net|nvidia\.cn)$/i;
 const uaFor = (host, req) => (REAL_UA_HOSTS.test(host) && req && req.headers["user-agent"]) || UA;
 
 // Header, die NICHT zur Zielseite weitergereicht werden (Privatsphäre bzw. vom Proxy selbst gesetzt).
@@ -194,6 +195,8 @@ const SEARCH = {
 // Adress-Tarnung: Skripte bestimmter Seiten sehen location.hostname/host/origin/href der ECHTEN Seite statt der Proxy-Adresse
 // (Spiele prüfen oft "läuft das auf crazygames.com?"). Einstellung fix: "games" (Standard), "all", "off".
 const FIX_HOSTS = /(^|\.)(crazygames\.com|poki\.com|poki-gdn\.com|gamedistribution\.com|y8\.com|kongregate\.com|armorgames\.com|miniclip\.com|newgrounds\.com|ngfiles\.com|itch\.io|itch\.zone|gamemonetize\.com|coolmathgames\.com|silvergames\.com|kiz10\.com|addictinggames\.com)$/i;
+// Streaming-Dienste (GeForce NOW) laufen über WebRTC: dort wird es automatisch erlaubt, überall sonst bleibt es aus (Einstellung "WebRTC erlauben" gilt für alle Seiten).
+const RTC_HOSTS = /(^|\.)(geforcenow\.com|nvidia\.com|nvidiagrid\.net|nvidia\.cn)$/i;
 // CrazyGames-SDK v3 funktioniert laut CrazyGames nur auf crazygames.com/localhost (sonst "disabled", jeder Aufruf wirft einen Fehler).
 // Darum liefert der Proxy eine Attrappe: init() klappt, Werbung ist sofort "fertig", Speicherstände liegen im Browser.
 function cgStub() {
@@ -1079,7 +1082,7 @@ const PH_O = "\uE000", PH_C = "\uE001";
 function rewriteHtml(html, base, topLevel, ck, o) {
   o = o || {};
   const NO_JS = process.env.NO_JS === "1" || o.js === false;
-  const ALLOW_WEBRTC = o.rtc != null ? o.rtc : process.env.ALLOW_WEBRTC === "1";
+  const ALLOW_WEBRTC = o.rtc != null ? o.rtc : process.env.ALLOW_WEBRTC === "1" || RTC_HOSTS.test(new URL(base).hostname);
   const FIXLOC = !NO_JS && locFix(new URL(base).hostname, o);
   if (NO_JS) {
     html = html
@@ -1889,7 +1892,7 @@ server.on("upgrade", (req, socket, head) => {
         const h = { ...req.headers, host: t.host, origin: po };
         for (const k of ["authorization", "cookie", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded", "via", "referer", "user-agent", "accept-language"]) delete h[k];
         for (const k of Object.keys(h)) if (!/^(host|origin|upgrade|connection|sec-websocket-(key|version|extensions|protocol)|pragma|cache-control)$/i.test(k)) delete h[k];
-        h["user-agent"] = UA;
+        h["user-agent"] = uaFor(t.hostname, req);
         if (wsCk) h.cookie = wsCk;
         h.connection = "Upgrade";
         h.upgrade = "websocket";
