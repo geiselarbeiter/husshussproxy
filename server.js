@@ -57,7 +57,7 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const ACCEPT_LANG = "en-US,en;q=0.9";
 // Roblox und sein Captcha (Arkose Labs) bekommen die echte Browser-Kennung, weil das Captcha sie mit dem Gerät abgleicht
-const REAL_UA_HOSTS = /(^|\.)(roblox\.com|rbxcdn\.com|robloxlabs\.com|arkoselabs\.com|funcaptcha\.com|geforcenow\.com|nvidia\.com|nvidiagrid\.net|nvidia\.cn)$/i;
+const REAL_UA_HOSTS = /(^|\.)(roblox\.com|rbxcdn\.com|robloxlabs\.com|arkoselabs\.com|funcaptcha\.com|geforcenow\.com|nvidia\.com|nvidiagrid\.net|nvidia\.cn|geo-fs\.com)$/i;
 const uaFor = (host, req) => (REAL_UA_HOSTS.test(host) && req && req.headers["user-agent"]) || UA;
 
 // Header, die NICHT zur Zielseite weitergereicht werden (Privatsphäre bzw. vom Proxy selbst gesetzt).
@@ -1727,6 +1727,10 @@ setTimeout(function(){p("(10 s um)")},10000);
     // Worker-Skripte sind vom Seiten-Shim mit ?__hhhw=1 markiert (Marker wird entfernt)
     const isWorker = target.searchParams.get("__hhhw") === "1";
     if (isWorker) target.searchParams.delete("__hhhw");
+    // GeoFS: Daten/Sounds/Modelle liegen im Hauptordner, nicht unter /backend/accounts/
+    if (/(^|\.)geo-fs\.com$/i.test(target.hostname)) {
+      target.pathname = target.pathname.replace(/^\/backend\/accounts\/(data|sounds|models|images|textures|shaders|icons)\//i, "/$1/");
+    }
 
     // Werbe-/Tracking-Server: sofort blockieren (schneller, privater)
     if (cfg.trk !== false && isTracker(target.hostname)) {
