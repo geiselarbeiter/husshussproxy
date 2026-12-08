@@ -1,4 +1,5 @@
-// Huss Huss Hub – Web-Proxy v14 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v15 · Node.js 18+, keine Abhängigkeiten.
+// Neu in v15: Diagnose-Seite /__dbg?u=<Adresse>: ruft eine Adresse wie der Proxy ab und zeigt Anfrage, Antwort (inkl. Umleitung) und Inhaltsanfang.
 // Neu in v14: Skripte/Stylesheets mit falschem Dateityp laden wieder (kein nosniff mehr, Typ nach Endung korrigiert), genauere Ladefehler-Diagnose.
 // Neu in v13: Logins (OAuth) über den Proxy: redirect_uri wird auf die echte Adresse umgeschrieben, JS-Weiterleitungen (location.href = ...) bleiben im Proxy.
 // Neu in v12: GeForce NOW (WebRTC für NVIDIA-Seiten automatisch erlaubt, echte Browser-Kennung auch im WebSocket).
@@ -1595,6 +1596,28 @@ setTimeout(function(){p("(10 s um)")},10000);
       });
     } catch (e) { done("FEHLER: " + e.message); }
     return;
+  }
+  if (reqUrl.pathname === "/__dbg") {
+    // Diagnose: ruft eine Adresse so ab wie der Proxy (mit den Sitzungs-Cookies) und zeigt Anfrage, Antwort und den Anfang des Inhalts.
+    // Nutzung: /__dbg?u=https://beispiel.de/datei.js  (Cookie-Werte werden nicht angezeigt, nur ihre Namen)
+    let dbg = "";
+    try {
+      const t = new URL(reqUrl.searchParams.get("u"));
+      if (!/^https?:$/.test(t.protocol)) throw new Error("nur http/https");
+      await assertPublicHost(t.hostname);
+      const ds = SESSIONS.get(cookies.hhh_sid);
+      const ck = ds ? cookieHeader(ds, t) : "";
+      const hh = { "user-agent": uaFor(t.hostname, req), accept: "*/*", "accept-language": ACCEPT_LANG, referer: reqUrl.searchParams.get("r") || t.origin + "/" };
+      if (ck) hh.cookie = ck;
+      dbg += "ANFRAGE GET " + t.href + "\n";
+      for (const [k, v] of Object.entries(hh)) dbg += k + ": " + (k === "cookie" ? ck.split("; ").map((x) => x.split("=")[0]).join(", ") + "  (nur Namen)" : v) + "\n";
+      const dr = await fetch(t, { redirect: "manual", headers: hh, signal: AbortSignal.timeout(15000) });
+      dbg += "\nANTWORT " + dr.status + "\n";
+      dr.headers.forEach((v, k) => { dbg += k + ": " + (k === "set-cookie" ? v.replace(/=[^;,]*/g, "=…") : v) + "\n"; });
+      dbg += "\nINHALT (Anfang)\n" + (await dr.text()).slice(0, 600) + "\n";
+    } catch (e) { dbg += "FEHLER: " + e.message + "\n"; }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+    return res.end(dbg);
   }
   if (reqUrl.pathname === "/__wipe" && req.method === "POST") {
     const ws = SESSIONS.get(cookies.hhh_sid);
