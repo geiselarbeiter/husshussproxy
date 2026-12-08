@@ -1,4 +1,5 @@
-// Huss Huss Hub – Web-Proxy v12 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v13 · Node.js 18+, keine Abhängigkeiten.
+// Neu in v13: Logins (OAuth) über den Proxy: redirect_uri wird auf die echte Adresse umgeschrieben, JS-Weiterleitungen (location.href = ...) bleiben im Proxy.
 // Neu in v12: GeForce NOW (WebRTC für NVIDIA-Seiten automatisch erlaubt, echte Browser-Kennung auch im WebSocket).
 // Neu in v11: CrazyGames-SDK-Ersatz (sdk.crazygames.com/crazygames-sdk-v3.js wird durch eine lokale Attrappe ersetzt: Spiele starten, keine Werbung).
 // Neu in v10: Spiele-Fix (Skripte sehen die echte Adresse, nötig für Domain-Prüfungen wie bei CrazyGames), Werbe-SDK-Adressprüfung (IMA),
@@ -194,7 +195,7 @@ const SEARCH = {
 // Einstellungen aus dem Cookie hhh_cfg (setzt das Einstellungsmenü); nur bekannte Werte werden übernommen
 // Adress-Tarnung: Skripte bestimmter Seiten sehen location.hostname/host/origin/href der ECHTEN Seite statt der Proxy-Adresse
 // (Spiele prüfen oft "läuft das auf crazygames.com?"). Einstellung fix: "games" (Standard), "all", "off".
-const FIX_HOSTS = /(^|\.)(crazygames\.com|poki\.com|poki-gdn\.com|gamedistribution\.com|y8\.com|kongregate\.com|armorgames\.com|miniclip\.com|newgrounds\.com|ngfiles\.com|itch\.io|itch\.zone|gamemonetize\.com|coolmathgames\.com|silvergames\.com|kiz10\.com|addictinggames\.com)$/i;
+const FIX_HOSTS = /(^|\.)(crazygames\.com|poki\.com|poki-gdn\.com|gamedistribution\.com|y8\.com|kongregate\.com|armorgames\.com|miniclip\.com|newgrounds\.com|ngfiles\.com|itch\.io|itch\.zone|gamemonetize\.com|coolmathgames\.com|silvergames\.com|kiz10\.com|addictinggames\.com|geforcenow\.com|nvidia\.com|nvidiagrid\.net)$/i;
 // Streaming-Dienste (GeForce NOW) laufen über WebRTC: dort wird es automatisch erlaubt, überall sonst bleibt es aus (Einstellung "WebRTC erlauben" gilt für alle Seiten).
 const RTC_HOSTS = /(^|\.)(geforcenow\.com|nvidia\.com|nvidiagrid\.net|nvidia\.cn)$/i;
 // CrazyGames-SDK v3 funktioniert laut CrazyGames nur auf crazygames.com/localhost (sonst "disabled", jeder Aufruf wirft einen Fehler).
@@ -255,8 +256,40 @@ function cgStub() {
 }
 const CG_STUB = "(" + cgStub.toString() + ")();\n";
 const locFix = (host, cfg) => (cfg.fix === "off" ? false : cfg.fix === "all" ? true : FIX_HOSTS.test(host));
-const LOC_RE = /(?<![\w$.])(?:(?:window|self|globalThis|document)\s*\.\s*)?location\s*\.\s*(hostname|host|origin|href)\b(?!\s*(?:=(?!=)|\+=))/g;
-const fixLoc = (js) => (js.indexOf("location") < 0 ? js : js.replace(LOC_RE, "(globalThis.__hhhLoc||location).$1"));
+const LOC_RE = /(?<![\w$.])(?:(?:window|self|globalThis|document)\s*\.\s*)?location\s*\.\s*(hostname|host|origin)\b(?!\s*(?:=(?!=)|\+=))/g;
+const HREF_RE = /(?<![\w$.])(?:(?:window|self|globalThis|document)\s*\.\s*)?location\s*\.\s*href\b/g;
+const ASSIGN_RE = /(?<![\w$.])(?:window|self|globalThis|document)\s*\.\s*location\s*=(?!=)/g;
+const CALL_RE = /(?<![\w$.])(?:(?:window|self|globalThis|document)\s*\.\s*)?location\s*\.\s*(assign|replace)\s*\(/g;
+const LOCX = "(globalThis.__hhhLoc||location)";
+const fixLoc = (js) => {
+  if (js.indexOf("location") < 0) return js;
+  return js.replace(LOC_RE, LOCX + ".$1").replace(HREF_RE, LOCX + ".href").replace(ASSIGN_RE, LOCX + ".href=").replace(CALL_RE, LOCX + ".$1(");
+};
+// OAuth & Co.: Adressen, die auf den Proxy selbst zeigen (z. B. redirect_uri), werden auf die echte Adresse der Seite umgeschrieben,
+// sonst lehnt der Login-Server sie ab ("invalid redirect_uri").
+function realOriginOf(req, cookies) {
+  try { const m = PROXY_PATH_RE.exec(new URL(req.headers.referer || "").pathname); if (m) return validOrigin(`${m[1]}://${m[2]}`); } catch {}
+  try { if (cookies.hhh_t) return validOrigin(decodeURIComponent(cookies.hhh_t)); } catch {}
+  return null;
+}
+const OAUTH_KEYS = ["redirect_uri", "redirect_url", "post_logout_redirect_uri", "return_to", "returnTo", "callback_url", "redirectUri", "redirect"];
+function fixOauth(target, req, cookies) {
+  const ph = String(req.headers.host || "");
+  if (!ph) return;
+  for (const k of OAUTH_KEYS) {
+    const v = target.searchParams.get(k);
+    if (!v || !v.includes(ph)) continue;
+    try {
+      const ru = new URL(v);
+      if (ru.host !== ph) continue;
+      const pm = PROXY_PATH_RE.exec(ru.pathname + ru.search);
+      let real = null;
+      if (pm) real = `${pm[1]}://${pm[2]}${pm[3] || "/"}${pm[4] || ""}`;
+      else { const ro = realOriginOf(req, cookies); if (ro) real = ro + ru.pathname + ru.search; }
+      if (real) target.searchParams.set(k, real);
+    } catch {}
+  }
+}
 function readCfg(raw) {
   let j = {};
   try { j = JSON.parse(decodeURIComponent(raw || "")) || {}; } catch {}
@@ -393,6 +426,10 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
   try {
     window.__hhhLoc = {
       hostname: REAL.hostname, host: REAL.host, origin: REAL.origin,
+      set href(v) { try { location.href = px(v); } catch (e) {} },
+      assign: function (u) { location.assign(px(u)); },
+      replace: function (u) { location.replace(px(u)); },
+      reload: function () { location.reload(); },
       get href() { var m = /^\/p\/(https?)\/([^\/?#]+)(.*)$/.exec(location.pathname + location.search); return (m ? m[1] + "://" + m[2] + m[3] : REAL.origin + location.pathname + location.search) + location.hash; },
     };
   } catch (e) {}
@@ -1662,6 +1699,7 @@ setTimeout(function(){p("(10 s um)")},10000);
       return res.end();
     }
     if (cfg.params !== false) stripTracking(target);
+    fixOauth(target, req, cookies);
     if (cfg.sdk !== false && target.hostname === "sdk.crazygames.com" && /crazygames-sdk-v3(\.min)?\.js$/.test(target.pathname)) {
       res.writeHead(200, withCookies({ "content-type": "application/javascript; charset=utf-8", "cache-control": "no-store" }));
       return res.end(CG_STUB);
@@ -1706,6 +1744,15 @@ setTimeout(function(){p("(10 s um)")},10000);
     let body;
     if (!["GET", "HEAD"].includes(req.method)) {
       body = await readBody(req, 8 * 1024 * 1024);
+      if (body.length && body.length < 262144 && /urlencoded|json|text\/plain/i.test(req.headers["content-type"] || "")) {
+        const ph = String(req.headers.host || "");
+        const ro = ph && body.includes(ph) ? realOriginOf(req, cookies) : null;
+        if (ro) {
+          let bt = body.toString("utf8");
+          for (const sch of ["https://", "http://"]) bt = bt.split(encodeURIComponent(sch + ph)).join(encodeURIComponent(ro)).split(sch + ph).join(ro);
+          body = Buffer.from(bt);
+        }
+      }
       if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
     }
 
