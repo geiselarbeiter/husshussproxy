@@ -1,4 +1,5 @@
-// Huss Huss Hub – Web-Proxy v13 · Node.js 18+, keine Abhängigkeiten.
+// Huss Huss Hub – Web-Proxy v14 · Node.js 18+, keine Abhängigkeiten.
+// Neu in v14: Skripte/Stylesheets mit falschem Dateityp laden wieder (kein nosniff mehr, Typ nach Endung korrigiert), genauere Ladefehler-Diagnose.
 // Neu in v13: Logins (OAuth) über den Proxy: redirect_uri wird auf die echte Adresse umgeschrieben, JS-Weiterleitungen (location.href = ...) bleiben im Proxy.
 // Neu in v12: GeForce NOW (WebRTC für NVIDIA-Seiten automatisch erlaubt, echte Browser-Kennung auch im WebSocket).
 // Neu in v11: CrazyGames-SDK-Ersatz (sdk.crazygames.com/crazygames-sdk-v3.js wird durch eine lokale Attrappe ersetzt: Spiele starten, keine Werbung).
@@ -557,7 +558,13 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
       if (!u) return;
       PROBES++;
       RAWFETCH(px(u), { credentials: "same-origin" }).then(
-        function (r) { rep("warn", ["→ Server antwortet mit HTTP " + r.status + (r.headers.get("x-hhh-blocked") ? " (vom Proxy blockiert)" : "") + " für " + real(u)]); },
+        function (r) {
+          var ct = r.headers.get("content-type") || "?";
+          r.text().then(
+            function (tx) { rep("warn", ["→ HTTP " + r.status + (r.headers.get("x-hhh-blocked") ? " (vom Proxy blockiert)" : "") + " · " + ct + " · " + tx.length + " Zeichen · Anfang: " + tx.slice(0, 70).replace(/\s+/g, " ") + " · " + real(u)]); },
+            function () { rep("warn", ["→ HTTP " + r.status + " · " + ct + " · Inhalt unvollständig (Verbindung abgebrochen) · " + real(u)]); }
+          );
+        },
         function (x) { rep("warn", ["→ Netzwerkfehler beim erneuten Abruf: " + real(u) + " – " + x]); }
       );
     } catch (x) {}
@@ -922,7 +929,7 @@ function shimMain(B, SPOOF, NAME, WEBRTC, CK0, UA0, LANG) {
     var list = [el].concat([].slice.call(el.querySelectorAll("[src],[href],[srcset],[poster],[data-src]")));
     list.forEach(function (n) {
       ["src", "href", "poster", "data-src"].forEach(function (a) {
-        var v = n.getAttribute(a);
+        var v = oga ? oga.call(n, a) : n.getAttribute(a);
         if (v != null) { var p = px(v); if (p !== v) osa.call(n, a, p); }
       });
       var s = n.getAttribute("srcset");
@@ -1658,7 +1665,7 @@ setTimeout(function(){p("(10 s um)")},10000);
   if (cookies.hhh_sid !== sess.id) setCookies.push(cookieStr(req, "hhh_sid", sess.id, null));
   const secure = req.socket.encrypted || req.headers["x-forwarded-proto"] === "https";
   const baseHeaders = {
-    "x-content-type-options": "nosniff",
+    
     "referrer-policy": "same-origin",
     "permissions-policy": "geolocation=(), camera=(), microphone=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()",
   };
@@ -1772,7 +1779,12 @@ setTimeout(function(){p("(10 s um)")},10000);
       return res.end();
     }
 
-    const type = upstream.headers.get("content-type") || "application/octet-stream";
+    let type = upstream.headers.get("content-type") || "application/octet-stream";
+    if (/^(application\/octet-stream|binary\/octet-stream|text\/plain|application\/x-unknown)\s*(;|$)/i.test(type)) {
+      const EXT_MIME = { js: "application/javascript", mjs: "application/javascript", css: "text/css", json: "application/json", wasm: "application/wasm", svg: "image/svg+xml" };
+      const em = /\.(js|mjs|css|json|wasm|svg)$/i.exec(target.pathname);
+      if (em) type = EXT_MIME[em[1].toLowerCase()];
+    }
     const isHtml = /text\/html|application\/xhtml/i.test(type);
     const isCss = /text\/css/i.test(type);
     const isWorkerJs = isWorker && /javascript|ecmascript/i.test(type);
